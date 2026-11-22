@@ -12,6 +12,10 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.src.common.logger import get_logger
+
+logger = get_logger(__name__)
+
 # ---------------------------------------------------------------------------
 # Cross-dialect schema compatibility compiler hooks
 # ---------------------------------------------------------------------------
@@ -100,26 +104,44 @@ def init_engine(db_url: Optional[str] = None):
     global engine, SessionLocal
     url = db_url or get_database_url()
 
-    if url.startswith("sqlite"):
-        engine = create_engine(
-            url,
-            connect_args={"check_same_thread": False},
-            echo=False,
-        )
-        @event.listens_for(engine, "connect")
-        def _set_sqlite_pragma(dbapi_connection, connection_record):
-            cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.close()
-    else:
-        engine = create_engine(
-            url,
-            pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
-            max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
-            pool_pre_ping=True,
-            pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "3600")),
-        )
+    try:
+        if url.startswith("sqlite"):
+            engine = create_engine(
+                url,
+                connect_args={"check_same_thread": False},
+                echo=False,
+            )
+            @event.listens_for(engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection, connection_record):
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.close()
+        else:
+            engine = create_engine(
+                url,
+                pool_size=int(os.getenv("DB_POOL_SIZE", "10")),
+                max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "20")),
+                pool_pre_ping=True,
+                pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "3600")),
+            )
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            logger.info("Successfully connected to PostgreSQL at %s", url.split("@")[-1] if "@" in url else url)
+
+    except Exception as exc:
+        if not url.startswith("sqlite"):
+            default_db_path = PROJECT_ROOT / "data" / "w_ntassoc.db"
+            default_db_path.parent.mkdir(parents=True, exist_ok=True)
+            fallback_url = f"sqlite:///{default_db_path.as_posix()}"
+            logger.warning(
+                "PostgreSQL connection to '%s' failed (%s). Falling back to SQLite database at '%s'.",
+                url.split("@")[-1] if "@" in url else url,
+                exc,
+                fallback_url,
+            )
+            return init_engine(fallback_url)
+        raise
 
     SessionLocal = sessionmaker(
         autocommit=False,

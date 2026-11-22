@@ -168,6 +168,19 @@ class EngineCoordinator:
                 user_id=str(resolved_user_id),
             )
 
+            total_pkts = e1_detection_out.summary.total_packets_encountered
+            proc_pkts = e1_detection_out.summary.successfully_processed_packets
+            failed_pkts = e1_detection_out.summary.failed_packets
+
+            logger.info(
+                "[PIPELINE-E1] Ingested file '%s': encountered=%d, parsed=%d, normalized=%d, failed=%d",
+                file_path_obj.name,
+                total_pkts,
+                proc_pkts,
+                len(e1_detection_out.records),
+                failed_pkts,
+            )
+
             self.message_handler.publish(
                 EventType.PCAP_INGESTION_COMPLETED,
                 batch_id=assigned_batch_uuid,
@@ -184,12 +197,20 @@ class EngineCoordinator:
             )
 
             internal_batch_id = storage_res["batch_id"]
+            logs_stored = storage_res.get("logs_stored", 0)
+
+            logger.info(
+                "[PIPELINE-E3] Persisted batch %d: %d traffic_log rows committed, %d errors recorded",
+                internal_batch_id,
+                logs_stored,
+                storage_res.get("errors_stored", 0),
+            )
 
             self.message_handler.publish(
                 EventType.LOGS_STORED,
                 batch_id=assigned_batch_uuid,
                 payload=storage_res,
-                message=f"E3 stored {storage_res['logs_stored']} logs for batch {internal_batch_id}.",
+                message=f"E3 stored {logs_stored} logs for batch {internal_batch_id}.",
             )
 
             # ------------------------------------------------------------------
@@ -214,6 +235,14 @@ class EngineCoordinator:
             total_matched = detection_batch_result.metrics.matched_results_count
             alerts_triggered = len(detection_batch_result.matched_outcomes)
 
+            logger.info(
+                "[PIPELINE-E2 & E4] Evaluated %d records: rules_evaluated=%d, matched_outcomes=%d, alerts_dispatched=%d",
+                len(e1_detection_out.records),
+                total_evaluated,
+                total_matched,
+                alerts_triggered,
+            )
+
             self.message_handler.publish(
                 EventType.DETECTION_COMPLETED,
                 batch_id=assigned_batch_uuid,
@@ -229,19 +258,25 @@ class EngineCoordinator:
             # Phase 5: Workflow Summary Compilation
             # ------------------------------------------------------------------
             elapsed = time.time() - start_time
+
+            # Guard: Do not report successful processing if zero packets were parsed or zero records were stored
+            raw_status = str(e1_storage_out.batch_metadata.get("processing_status", "SUCCESS"))
+            if total_pkts == 0 or logs_stored == 0:
+                final_status = "FAILED" if total_pkts == 0 else "PARTIAL_SUCCESS"
+            else:
+                final_status = raw_status
+
             summary_dict = {
                 "batch_id": internal_batch_id,
                 "batch_uuid": assigned_batch_uuid,
                 "user_id": resolved_user_id,
                 "file_name": file_path_obj.name,
                 "file_format": e1_storage_out.batch_metadata.get("file_format", "pcap"),
-                "processing_status": str(
-                    e1_storage_out.batch_metadata.get("processing_status", "SUCCESS")
-                ),
-                "total_records": e1_detection_out.summary.total_packets_encountered,
-                "processed_records": e1_detection_out.summary.successfully_processed_packets,
-                "failed_records": e1_detection_out.summary.failed_packets,
-                "logs_stored": storage_res["logs_stored"],
+                "processing_status": final_status,
+                "total_records": total_pkts,
+                "processed_records": proc_pkts,
+                "failed_records": failed_pkts,
+                "logs_stored": logs_stored,
                 "errors_stored": storage_res["errors_stored"],
                 "rules_evaluated": total_evaluated,
                 "suspicious_matches": total_matched,

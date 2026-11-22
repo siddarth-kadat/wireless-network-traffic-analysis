@@ -54,16 +54,39 @@ def _format_log(l: Traffic_Log) -> Dict[str, Any]:
         except Exception:
             pass
 
+    details_dict = parsed_details if isinstance(parsed_details, dict) else {}
+    wireless = details_dict.get("wireless", {}) if isinstance(details_dict.get("wireless"), dict) else {}
+
+    # Extract wireless and packet attributes safely from log_details
+    packet_length = details_dict.get("packet_length") or details_dict.get("captured_length") or 0
+    ssid = wireless.get("ssid") or details_dict.get("ssid") or ""
+    bssid = wireless.get("bssid") or details_dict.get("bssid") or ""
+    frame_type = wireless.get("frame_type") or details_dict.get("frame_type") or ""
+    frame_subtype = wireless.get("frame_subtype") or details_dict.get("frame_subtype") or ""
+    channel = wireless.get("channel") if wireless.get("channel") is not None else details_dict.get("channel")
+    signal_strength = wireless.get("signal_strength") if wireless.get("signal_strength") is not None else details_dict.get("signal_strength")
+
+    # If IP is absent (e.g. pure 802.11 Layer 2 frames), fallback to source/destination MAC
+    src_addr = l.source_address if (l.source_address and l.source_address.strip()) else (l.source_mac or "")
+    dst_addr = l.destination_address if (l.destination_address and l.destination_address.strip()) else (l.destination_mac or "")
+
     return {
         "log_id": str(l.log_uuid),
         "internal_id": l.log_id,
         "batch_id": l.batch_id,
         "timestamp": l.timestamp.isoformat() if l.timestamp else "",
-        "source_address": l.source_address or "",
-        "destination_address": l.destination_address or "",
+        "source_address": src_addr,
+        "destination_address": dst_addr,
         "source_mac": l.source_mac or "",
         "destination_mac": l.destination_mac or "",
         "protocol": l.protocol or "UNKNOWN",
+        "packet_length": packet_length,
+        "ssid": ssid,
+        "bssid": bssid,
+        "frame_type": frame_type,
+        "frame_subtype": frame_subtype,
+        "channel": channel,
+        "signal_strength": signal_strength,
         "log_details": parsed_details,
     }
 
@@ -94,10 +117,26 @@ async def upload_pcap_batch(
         with open(temp_target, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
+        file_size = temp_target.stat().st_size
+        logger.info(
+            "PCAP Upload received: file='%s' (temp='%s', size=%d bytes), user_id=%s",
+            clean_filename, temp_target.name, file_size, user_id
+        )
+
         # Execute coordinated end-to-end pipeline (E1 -> E3 -> E2 -> E4 -> E3)
         summary = default_engine_coordinator.process_pcap_file(
             file_path=temp_target,
             user_id=user_id,
+        )
+
+        logger.info(
+            "PCAP Batch processed successfully: batch_uuid=%s, total=%d, processed=%d, failed=%d, stored=%d, alerts=%d",
+            summary.get("batch_uuid"),
+            summary.get("total_records", 0),
+            summary.get("processed_records", 0),
+            summary.get("failed_records", 0),
+            summary.get("logs_stored", 0),
+            summary.get("alerts_generated", 0),
         )
 
         return {
@@ -259,6 +298,11 @@ def get_traffic_logs(
         # Paginate
         stmt = query.order_by(Traffic_Log.log_id.desc()).offset(offset).limit(limit)
         logs = list(session.scalars(stmt).all())
+
+        logger.info(
+            "API /api/logs: queried batch_id=%s, protocol=%s, search=%s, page=%d, limit=%d -> returning %d of %d records",
+            batch_id, protocol, search, page, limit, len(logs), total
+        )
 
         return {
             "total": total,

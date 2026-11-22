@@ -237,7 +237,7 @@ export default function UploadPCAP() {
                 Upload Another Capture
               </button>
               <button
-                onClick={() => navigate('/traffic-logs')}
+                onClick={() => navigate('/traffic-logs', { state: { batchId: resultBatch.batch_id } })}
                 className="w-full sm:w-auto py-2 px-4 rounded-md bg-primary hover:bg-primary-hover text-white font-bold text-xs flex items-center justify-center gap-2 transition"
               >
                 <span>Inspect Extracted Logs</span>
