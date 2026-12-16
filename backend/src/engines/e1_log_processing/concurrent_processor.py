@@ -24,6 +24,7 @@ Concurrency Strategy Justification:
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import threading
 from typing import Any, Callable, Generator, Iterable, List, Optional, Sequence, TypeVar
 
 from ...common.configuration import settings
@@ -63,6 +64,17 @@ class ConcurrentProcessor:
         self.max_workers = max_workers or settings.default_workers
         self.chunk_size = chunk_size or settings.chunk_size
         self.stats = ConcurrencyStats(worker_count=self.max_workers)
+        self._stats_lock = threading.Lock()
+
+    def calculate_chunk_size(self, total_items: int) -> int:
+        """Calculates a bounded chunk size that distributes work across workers."""
+        if total_items <= 0:
+            return self.chunk_size
+        if self.max_workers <= 1 or total_items <= 1:
+            return max(1, min(self.chunk_size, total_items))
+        if total_items >= self.max_workers:
+            return min(self.chunk_size, max(1, total_items // self.max_workers))
+        return 1
 
     def process_items_concurrently(
         self,
@@ -86,9 +98,10 @@ class ConcurrentProcessor:
         if not items:
             return []
 
-        self.stats.total_tasks = len(items)
-        self.stats.completed_tasks = 0
-        self.stats.failed_tasks = 0
+        with self._stats_lock:
+            self.stats.total_tasks = len(items)
+            self.stats.completed_tasks = 0
+            self.stats.failed_tasks = 0
         results: List[R] = []
 
         # If only 1 item or 1 worker, avoid thread overhead and execute directly
@@ -98,9 +111,11 @@ class ConcurrentProcessor:
                 try:
                     res = task_fn(item)
                     results.append(res)
-                    self.stats.completed_tasks += 1
+                    with self._stats_lock:
+                        self.stats.completed_tasks += 1
                 except Exception as exc:
-                    self.stats.failed_tasks += 1
+                    with self._stats_lock:
+                        self.stats.failed_tasks += 1
                     logger.error("Task failed in sequential execution: %s", exc)
                     raise
             return results
@@ -122,9 +137,11 @@ class ConcurrentProcessor:
                 try:
                     res = future.result()
                     results.append(res)
-                    self.stats.completed_tasks += 1
+                    with self._stats_lock:
+                        self.stats.completed_tasks += 1
                 except Exception as exc:
-                    self.stats.failed_tasks += 1
+                    with self._stats_lock:
+                        self.stats.failed_tasks += 1
                     logger.error("Worker failure on item '%s': %s", item, exc)
                     # Propagate or collect error depending on policy
                     raise ConcurrencyError(

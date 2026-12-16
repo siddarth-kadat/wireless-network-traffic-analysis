@@ -4,19 +4,25 @@ Coordinates the end-to-end execution of Ingestion, Validation, Parsing,
 Processing, and Concurrency, packaging structured outputs for E2 and E3.
 """
 
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from ...common.constants import ProcessingStatus, ValidationStatus
 from ...common.logger import get_logger
 from .concurrent_processor import ConcurrentProcessor
 from .log_ingestion import IngestedFileMetadata, LogIngestion
-from .log_parser import PcapParser
-from .log_processor import LogProcessor, ProcessedRecord, ProcessingErrorRecord
+from .log_parser import ParsedPacket, PcapParser
+from .log_processor import (
+    LogProcessor,
+    ProcessedRecord,
+    ProcessingCounters,
+    ProcessingErrorRecord,
+)
 from .log_validation import LogValidator, ValidationResult
 
 logger = get_logger(__name__)
@@ -70,6 +76,22 @@ class E1StorageOutput:
     summary: ProcessingSummary
 
 
+@dataclass
+class PacketBatchProcessingResult:
+    """Detailed outcome and timing for an E1 packet-processing pass."""
+
+    records: List[ProcessedRecord]
+    errors: List[ProcessingErrorRecord]
+    counters: ProcessingCounters
+    start_time: float
+    end_time: float
+    execution_time_seconds: float
+    worker_threads_used: int
+    configured_workers: int
+    mode: str
+    chunks_processed: int = 1
+
+
 class E1ProcessingPipeline:
     """Full coordinator for the E1 Log Processing Engine."""
 
@@ -91,6 +113,156 @@ class E1ProcessingPipeline:
         self.parser = PcapParser()
         self.concurrent_processor = ConcurrentProcessor(max_workers=max_workers)
 
+    def process_packets_sequential(
+        self,
+        parsed_packets: Sequence[ParsedPacket],
+        batch_id: str,
+    ) -> PacketBatchProcessingResult:
+        """Processes preloaded ParsedPacket records sequentially on a single thread.
+
+        Args:
+            parsed_packets: Preloaded ParsedPacket sequence to process.
+            batch_id: Batch identifier attached to normalized records.
+
+        Returns:
+            PacketBatchProcessingResult with high-resolution perf_counter timing.
+        """
+        processor = LogProcessor(batch_id=batch_id)
+        processed_records: List[ProcessedRecord] = []
+        processing_errors: List[ProcessingErrorRecord] = []
+
+        start_time = time.perf_counter()
+        for parsed_pkt in parsed_packets:
+            rec, err = processor.process_packet(parsed_pkt)
+            if rec is not None:
+                processed_records.append(rec)
+            if err is not None:
+                processing_errors.append(err)
+        end_time = time.perf_counter()
+
+        elapsed = max(end_time - start_time, 1e-9) if parsed_packets else max(end_time - start_time, 0.0)
+        return PacketBatchProcessingResult(
+            records=processed_records,
+            errors=processing_errors,
+            counters=processor.counters,
+            start_time=start_time,
+            end_time=end_time,
+            execution_time_seconds=elapsed,
+            worker_threads_used=1 if parsed_packets else 0,
+            configured_workers=1,
+            mode="sequential",
+            chunks_processed=1 if parsed_packets else 0,
+        )
+
+    def process_packets_concurrent(
+        self,
+        parsed_packets: Sequence[ParsedPacket],
+        batch_id: str,
+        concurrent_processor: Optional[ConcurrentProcessor] = None,
+    ) -> PacketBatchProcessingResult:
+        """Processes preloaded ParsedPacket records using E1 ConcurrentProcessor.
+
+        Uses bounded chunking (chunk_stream), ThreadPoolExecutor worker threads,
+        and threading.Lock synchronization to preserve deterministic ordering
+        without race conditions, loss, or duplication.
+
+        Args:
+            parsed_packets: Preloaded ParsedPacket sequence to process.
+            batch_id: Batch identifier attached to normalized records.
+            concurrent_processor: Optional ConcurrentProcessor instance.
+
+        Returns:
+            PacketBatchProcessingResult with high-resolution perf_counter timing.
+        """
+        cp = concurrent_processor or self.concurrent_processor
+        if not parsed_packets:
+            start_time = time.perf_counter()
+            end_time = time.perf_counter()
+            return PacketBatchProcessingResult(
+                records=[],
+                errors=[],
+                counters=ProcessingCounters(),
+                start_time=start_time,
+                end_time=end_time,
+                execution_time_seconds=max(end_time - start_time, 0.0),
+                worker_threads_used=0,
+                configured_workers=cp.max_workers,
+                mode="concurrent",
+                chunks_processed=0,
+            )
+
+        agg_lock = threading.Lock()
+        results_by_chunk: Dict[
+            int,
+            Tuple[List[ProcessedRecord], List[ProcessingErrorRecord], ProcessingCounters],
+        ] = {}
+        worker_thread_ids: Set[int] = set()
+
+        def _process_chunk(indexed_chunk: Tuple[int, List[ParsedPacket]]) -> int:
+            chunk_idx, chunk_packets = indexed_chunk
+            tid = threading.get_ident()
+            chunk_processor = LogProcessor(batch_id=batch_id)
+            chunk_records: List[ProcessedRecord] = []
+            chunk_errors: List[ProcessingErrorRecord] = []
+
+            for parsed_pkt in chunk_packets:
+                rec, err = chunk_processor.process_packet(parsed_pkt)
+                if rec is not None:
+                    chunk_records.append(rec)
+                if err is not None:
+                    chunk_errors.append(err)
+
+            with agg_lock:
+                worker_thread_ids.add(tid)
+                results_by_chunk[chunk_idx] = (
+                    chunk_records,
+                    chunk_errors,
+                    chunk_processor.counters,
+                )
+            return chunk_idx
+
+        start_time = time.perf_counter()
+        effective_chunk_size = cp.calculate_chunk_size(len(parsed_packets))
+        indexed_chunks = list(
+            enumerate(cp.chunk_stream(parsed_packets, chunk_size=effective_chunk_size))
+        )
+
+        cp.process_items_concurrently(
+            items=indexed_chunks,
+            task_fn=_process_chunk,
+            task_description="packet chunks",
+        )
+
+        processed_records: List[ProcessedRecord] = []
+        processing_errors: List[ProcessingErrorRecord] = []
+        total_counters = ProcessingCounters()
+
+        for chunk_idx in range(len(indexed_chunks)):
+            chunk_recs, chunk_errs, chunk_cnt = results_by_chunk[chunk_idx]
+            processed_records.extend(chunk_recs)
+            processing_errors.extend(chunk_errs)
+            total_counters.total_packets += chunk_cnt.total_packets
+            total_counters.processed_packets += chunk_cnt.processed_packets
+            total_counters.failed_packets += chunk_cnt.failed_packets
+            total_counters.skipped_packets += chunk_cnt.skipped_packets
+
+        end_time = time.perf_counter()
+        elapsed = max(end_time - start_time, 1e-9)
+        workers_used = max(1, len(worker_thread_ids))
+
+        return PacketBatchProcessingResult(
+            records=processed_records,
+            errors=processing_errors,
+            counters=total_counters,
+            start_time=start_time,
+            end_time=end_time,
+            execution_time_seconds=elapsed,
+            worker_threads_used=workers_used,
+            configured_workers=cp.max_workers,
+            mode="concurrent",
+            chunks_processed=len(indexed_chunks),
+        )
+
     def process_file(
         self,
         file_path: Union[str, Path],
@@ -107,6 +279,29 @@ class E1ProcessingPipeline:
         Returns:
             Tuple of (E1DetectionOutput for E2, E1StorageOutput for E3).
         """
+        detection_output, storage_output, _, _ = self.process_file_with_packets(
+            file_path=file_path,
+            batch_id=batch_id,
+            user_id=user_id,
+        )
+        return detection_output, storage_output
+
+    def process_file_with_packets(
+        self,
+        file_path: Union[str, Path],
+        batch_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Tuple[
+        E1DetectionOutput,
+        E1StorageOutput,
+        List[ParsedPacket],
+        Optional[PacketBatchProcessingResult],
+    ]:
+        """Runs the complete E1 pipeline and also returns preloaded ParsedPackets.
+
+        Keeping parsed_packets in the return value (rather than on self) keeps
+        the pipeline stateless and thread-safe across concurrent requests.
+        """
         start_wall = time.time()
         start_iso = datetime.now(timezone.utc).isoformat()
         assigned_batch_id = batch_id or str(uuid.uuid4())
@@ -118,6 +313,9 @@ class E1ProcessingPipeline:
         warnings: List[str] = []
         processing_errors: List[ProcessingErrorRecord] = []
         processed_records: List[ProcessedRecord] = []
+        parsed_packets: List[ParsedPacket] = []
+        batch_proc_result: Optional[PacketBatchProcessingResult] = None
+        counters = ProcessingCounters()
         validation_status = ValidationStatus.INVALID
         processing_status = ProcessingStatus.FAILED
 
@@ -130,7 +328,7 @@ class E1ProcessingPipeline:
             err_msg = f"Ingestion error: {str(exc)}"
             errors.append(err_msg)
             logger.error("File '%s' failed ingestion: %s", file_name, exc)
-            return self._build_failure_outputs(
+            det_out, stor_out = self._build_failure_outputs(
                 assigned_batch_id,
                 file_name,
                 file_format,
@@ -142,6 +340,7 @@ class E1ProcessingPipeline:
                 warnings,
                 user_id,
             )
+            return det_out, stor_out, [], None
 
         # Step 2: Validation
         val_res = self.validator.validate(metadata)
@@ -151,7 +350,7 @@ class E1ProcessingPipeline:
 
         if not val_res.is_valid:
             logger.error("File '%s' failed validation: %s", file_name, val_res.errors)
-            return self._build_failure_outputs(
+            det_out, stor_out = self._build_failure_outputs(
                 assigned_batch_id,
                 file_name,
                 file_format,
@@ -163,32 +362,40 @@ class E1ProcessingPipeline:
                 warnings,
                 user_id,
             )
+            return det_out, stor_out, [], None
 
-        # Step 3 & 4: Parsing and Processing
-        processor = LogProcessor(batch_id=assigned_batch_id)
-
+        # Step 3 & 4: Parsing and Concurrent Processing
         try:
             packet_stream = self.parser.parse_file(metadata.file_path)
             for parsed_pkt in packet_stream:
-                rec, err = processor.process_packet(parsed_pkt)
-                if rec:
-                    processed_records.append(rec)
-                if err:
-                    processing_errors.append(err)
-
+                parsed_packets.append(parsed_pkt)
         except Exception as exc:
             err_msg = f"Parsing pipeline interrupted: {str(exc)}"
             errors.append(err_msg)
             logger.error("Parsing failure on file '%s': %s", file_name, exc)
 
+        if parsed_packets:
+            try:
+                batch_proc_result = self.process_packets_concurrent(
+                    parsed_packets=parsed_packets,
+                    batch_id=assigned_batch_id,
+                )
+                processed_records = batch_proc_result.records
+                processing_errors = batch_proc_result.errors
+                counters = batch_proc_result.counters
+            except Exception as exc:
+                err_msg = f"Concurrent processing interrupted: {str(exc)}"
+                errors.append(err_msg)
+                logger.error("Concurrent processing failure on file '%s': %s", file_name, exc)
+
         end_wall = time.time()
         end_iso = datetime.now(timezone.utc).isoformat()
         duration = max(end_wall - start_wall, 0.0001)
 
-        total_pkts = processor.counters.total_packets
-        proc_pkts = processor.counters.processed_packets
-        failed_pkts = processor.counters.failed_packets
-        skipped_pkts = processor.counters.skipped_packets
+        total_pkts = counters.total_packets
+        proc_pkts = counters.processed_packets
+        failed_pkts = counters.failed_packets
+        skipped_pkts = counters.skipped_packets
         pps = round(total_pkts / duration, 2)
 
         if total_pkts == 0 and not errors:
@@ -259,7 +466,7 @@ class E1ProcessingPipeline:
             duration,
         )
 
-        return detection_output, storage_output
+        return detection_output, storage_output, parsed_packets, batch_proc_result
 
     def process_multiple_files(
         self,

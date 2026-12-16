@@ -14,10 +14,16 @@ from .log_processor import (
     ProcessingErrorRecord,
 )
 from .log_validation import LogValidator, ValidationResult
+from .performance_benchmark import (
+    E1PerformanceBenchmark,
+    EquivalenceReport,
+    verify_output_equivalence,
+)
 from .processing_pipeline import (
     E1DetectionOutput,
     E1ProcessingPipeline,
     E1StorageOutput,
+    PacketBatchProcessingResult,
     ProcessingSummary,
 )
 
@@ -37,6 +43,10 @@ __all__ = [
     "ConcurrencyStats",
     "E1ProcessingPipeline",
     "ProcessingSummary",
+    "PacketBatchProcessingResult",
     "E1DetectionOutput",
     "E1StorageOutput",
+    "E1PerformanceBenchmark",
+    "EquivalenceReport",
+    "verify_output_equivalence",
 ]

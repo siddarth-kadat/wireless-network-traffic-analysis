@@ -12,6 +12,7 @@ import {
 import { batchService } from '../services/batchService';
 import { useAuth } from '../context/AuthContext';
 import StatusBadge from '../components/StatusBadge';
+import ProcessingPerformanceComparison from '../components/ProcessingPerformanceComparison';
 
 export default function UploadPCAP() {
   const { user } = useAuth();
@@ -247,6 +248,14 @@ export default function UploadPCAP() {
           </div>
         )}
       </div>
+
+      {/* Processing Performance Comparison */}
+      {resultBatch && (
+        <ProcessingPerformanceComparison
+          data={resultBatch.performance_comparison}
+          batchId={resultBatch.batch_id}
+        />
+      )}
 
       {/* Engine Architecture Context Box */}
       <div className="bg-white border border-border border-l-4 border-l-primary rounded-md p-5 space-y-2 text-xs">

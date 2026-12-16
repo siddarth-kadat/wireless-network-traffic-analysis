@@ -24,6 +24,7 @@ import TrafficChart from '../charts/TrafficChart';
 import ProtocolDistributionChart from '../charts/ProtocolDistributionChart';
 import SeverityChart from '../charts/SeverityChart';
 import AlertTrendChart from '../charts/AlertTrendChart';
+import ProcessingPerformanceComparison from '../components/ProcessingPerformanceComparison';
 
 import { alertService } from '../services/alertService';
 import { logService } from '../services/logService';
@@ -42,6 +43,7 @@ export default function Dashboard() {
   const [rules, setRules] = useState([]);
   const [logs, setLogs] = useState([]);
   const [detectionResults, setDetectionResults] = useState([]);
+  const [latestPerformance, setLatestPerformance] = useState(null);
   const [lastUpdated, setLastUpdated] = useState(new Date());
 
   const isLive = getBackendStatus();
@@ -49,12 +51,13 @@ export default function Dashboard() {
   const loadDashboardData = async () => {
     setLoading(true);
     try {
-      const [fetchedAlerts, fetchedBatches, fetchedRules, fetchedLogs, fetchedResults] = await Promise.all([
+      const [fetchedAlerts, fetchedBatches, fetchedRules, fetchedLogs, fetchedResults, fetchedPerf] = await Promise.all([
         alertService.getAlerts(),
         batchService.getBatches(),
         detectionService.getRules(),
         logService.getTrafficLogs(),
         detectionService.getDetectionResults(),
+        batchService.getLatestPerformance().catch(() => null),
       ]);
 
       setAlerts(Array.isArray(fetchedAlerts) ? fetchedAlerts : fetchedAlerts?.items || []);
@@ -62,6 +65,7 @@ export default function Dashboard() {
       setRules(Array.isArray(fetchedRules) ? fetchedRules : fetchedRules?.items || []);
       setLogs(Array.isArray(fetchedLogs) ? fetchedLogs : fetchedLogs?.items || []);
       setDetectionResults(Array.isArray(fetchedResults) ? fetchedResults : fetchedResults?.items || []);
+      setLatestPerformance(fetchedPerf && fetchedPerf.available ? fetchedPerf : null);
       setLastUpdated(new Date());
     } catch (err) {
       console.error('Failed to load SOC dashboard metrics:', err);
@@ -292,6 +296,14 @@ export default function Dashboard() {
         <SeverityChart />
         <AlertTrendChart />
       </div>
+
+      {/* Latest E1 Processing Performance Comparison (when benchmark available) */}
+      {latestPerformance && latestPerformance.available && (
+        <ProcessingPerformanceComparison
+          data={latestPerformance}
+          batchId={latestPerformance.batch_id}
+        />
+      )}
 
       {/* Recent Security Alerts Section */}
       <div className="bg-white border border-border rounded-md p-6 space-y-4">

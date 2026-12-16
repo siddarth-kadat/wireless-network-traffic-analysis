@@ -16,6 +16,9 @@ from typing import Any, Dict, Optional, Union
 
 from backend.src.common.logger import get_logger
 from backend.src.database.connection import SessionLocal
+from backend.src.engines.e1_log_processing.performance_benchmark import (
+    E1PerformanceBenchmark,
+)
 from backend.src.engines.e1_log_processing.processing_pipeline import (
     E1DetectionOutput,
     E1ProcessingPipeline,
@@ -87,6 +90,7 @@ class EngineCoordinator:
         detection_engine: Optional[SuspiciousPatternDetectionEngine] = None,
         e1_pipeline: Optional[E1ProcessingPipeline] = None,
         message_handler: Optional[MessageHandler] = None,
+        performance_benchmark: Optional[E1PerformanceBenchmark] = None,
     ) -> None:
         """Initializes and wires together all four engines."""
         # 1. E3 Storage Engine
@@ -109,6 +113,12 @@ class EngineCoordinator:
         # 5. Message & Event Broker
         self.message_handler = message_handler or default_message_handler
 
+        # 6. Isolated E1 Sequential vs Multithreaded Benchmark Service
+        self.performance_benchmark = performance_benchmark or E1PerformanceBenchmark(
+            max_workers=self.e1_pipeline.concurrent_processor.max_workers,
+            chunk_size=self.e1_pipeline.concurrent_processor.chunk_size,
+        )
+
         logger.info("EngineCoordinator successfully initialized and all 4 engines wired.")
 
     def process_pcap_file(
@@ -116,6 +126,7 @@ class EngineCoordinator:
         file_path: Union[str, Path],
         user_id: Optional[Union[int, str]] = None,
         batch_id: Optional[str] = None,
+        include_benchmark: bool = True,
     ) -> Dict[str, Any]:
         """Executes the complete PCAP ingestion, detection, and alerting lifecycle.
 
@@ -162,11 +173,46 @@ class EngineCoordinator:
             # ------------------------------------------------------------------
             # Phase 1: E1 Log Processing Engine
             # ------------------------------------------------------------------
-            e1_detection_out, e1_storage_out = self.e1_pipeline.process_file(
+            (
+                e1_detection_out,
+                e1_storage_out,
+                parsed_packets,
+                prod_batch_result,
+            ) = self.e1_pipeline.process_file_with_packets(
                 file_path=file_path_obj,
                 batch_id=assigned_batch_uuid,
                 user_id=str(resolved_user_id),
             )
+
+            # Isolated E1 Sequential vs Multithreaded Benchmark (no DB/E2/E4 side effects)
+            performance_comparison: Optional[Dict[str, Any]] = None
+            if include_benchmark:
+                try:
+                    prod_e1_ms = (
+                        prod_batch_result.execution_time_seconds * 1000.0
+                        if prod_batch_result is not None
+                        else None
+                    )
+                    performance_comparison = self.performance_benchmark.run_comparison(
+                        parsed_packets=parsed_packets,
+                        batch_id=assigned_batch_uuid,
+                        pipeline=self.e1_pipeline,
+                        production_e1_time_ms=prod_e1_ms,
+                    )
+                except Exception as bench_exc:
+                    logger.warning(
+                        "[BENCHMARK-E1] Performance comparison failed for batch %s: %s",
+                        assigned_batch_uuid,
+                        bench_exc,
+                    )
+                    performance_comparison = {
+                        "batch_id": assigned_batch_uuid,
+                        "available": False,
+                        "status": "failed",
+                        "total_records": len(parsed_packets),
+                        "error": str(bench_exc),
+                        "outputs_match": False,
+                    }
 
             total_pkts = e1_detection_out.summary.total_packets_encountered
             proc_pkts = e1_detection_out.summary.successfully_processed_packets
@@ -282,6 +328,7 @@ class EngineCoordinator:
                 "suspicious_matches": total_matched,
                 "alerts_generated": alerts_triggered,
                 "duration_seconds": round(elapsed, 3),
+                "performance_comparison": performance_comparison,
             }
 
             self.message_handler.publish(

@@ -10,6 +10,7 @@ import {
 import DataTable from '../components/DataTable';
 import DetailModal from '../components/DetailModal';
 import StatusBadge from '../components/StatusBadge';
+import ProcessingPerformanceComparison from '../components/ProcessingPerformanceComparison';
 import { batchService } from '../services/batchService';
 
 export default function ProcessingBatches() {
@@ -18,6 +19,7 @@ export default function ProcessingBatches() {
   const [selectedBatch, setSelectedBatch] = useState(null);
   const [batchErrors, setBatchErrors] = useState([]);
   const [loadingErrors, setLoadingErrors] = useState(false);
+  const [batchPerformance, setBatchPerformance] = useState(null);
 
   const fetchBatches = async () => {
     setLoading(true);
@@ -38,9 +40,16 @@ export default function ProcessingBatches() {
   const handleInspectBatch = async (batch) => {
     setSelectedBatch(batch);
     setLoadingErrors(true);
+    setBatchPerformance(batch.performance_comparison || null);
     try {
-      const errors = await batchService.getBatchErrors(batch.batch_id);
+      const [errors, perf] = await Promise.all([
+        batchService.getBatchErrors(batch.batch_id),
+        batch.performance_comparison
+          ? Promise.resolve(batch.performance_comparison)
+          : batchService.getBatchPerformance(batch.batch_id).catch(() => null),
+      ]);
       setBatchErrors(errors);
+      setBatchPerformance(perf);
     } catch (err) {
       console.error('Failed to load batch errors:', err);
       setBatchErrors([]);
@@ -213,6 +222,13 @@ export default function ProcessingBatches() {
                 </div>
               )}
             </div>
+
+            {batchPerformance?.available && (
+              <ProcessingPerformanceComparison
+                data={batchPerformance}
+                batchId={selectedBatch.batch_id}
+              />
+            )}
           </div>
         )}
       </DetailModal>

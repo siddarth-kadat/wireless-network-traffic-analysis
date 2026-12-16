@@ -101,6 +101,23 @@ export const batchService = {
   },
 
   /**
+   * Retrieve E1 sequential vs multithreaded performance comparison for a batch
+   */
+  async getBatchPerformance(batchId) {
+    if (!batchId) return null;
+    const live = await apiRequest(`/api/batches/${batchId}/performance`);
+    return live || null;
+  },
+
+  /**
+   * Retrieve the latest E1 sequential vs multithreaded performance comparison
+   */
+  async getLatestPerformance() {
+    const live = await apiRequest('/api/batches/performance/latest');
+    return live || null;
+  },
+
+  /**
    * Reset local state to seed data (useful for test resets)
    */
   resetState() {

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import os
 import shutil
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +31,39 @@ router = APIRouter(prefix="/api", tags=["Batches & Traffic Logs"])
 
 ALLOWED_EXTENSIONS = {".pcap", ".pcapng", ".cap"}
 UPLOAD_DIR = Path("data/uploads")
+
+# Bounded in-memory cache of E1 sequential vs multithreaded benchmark results
+# (avoids changing the relational database schema).
+_MAX_CACHED_BENCHMARKS = 100
+_BENCHMARK_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_BENCHMARK_CACHE_LOCK = threading.Lock()
+_LATEST_BENCHMARK_KEY: Optional[str] = None
+
+
+def _store_benchmark_result(batch_uuid: str, internal_id: Any, data: Optional[Dict[str, Any]]) -> None:
+    global _LATEST_BENCHMARK_KEY
+    if not data:
+        return
+    with _BENCHMARK_CACHE_LOCK:
+        for key in (str(batch_uuid), str(internal_id)):
+            if key in _BENCHMARK_CACHE:
+                _BENCHMARK_CACHE.move_to_end(key)
+            _BENCHMARK_CACHE[key] = data
+        while len(_BENCHMARK_CACHE) > _MAX_CACHED_BENCHMARKS * 2:
+            _BENCHMARK_CACHE.popitem(last=False)
+        _LATEST_BENCHMARK_KEY = str(batch_uuid)
+
+
+def _get_cached_benchmark(batch_id: str) -> Optional[Dict[str, Any]]:
+    with _BENCHMARK_CACHE_LOCK:
+        return _BENCHMARK_CACHE.get(str(batch_id))
+
+
+def _get_latest_cached_benchmark() -> Optional[Dict[str, Any]]:
+    with _BENCHMARK_CACHE_LOCK:
+        if _LATEST_BENCHMARK_KEY and _LATEST_BENCHMARK_KEY in _BENCHMARK_CACHE:
+            return _BENCHMARK_CACHE[_LATEST_BENCHMARK_KEY]
+        return None
 
 
 def _format_batch(b: Log_Batch) -> Dict[str, Any]:
@@ -139,6 +174,13 @@ async def upload_pcap_batch(
             summary.get("alerts_generated", 0),
         )
 
+        performance_comparison = summary.get("performance_comparison")
+        _store_benchmark_result(
+            batch_uuid=str(summary["batch_uuid"]),
+            internal_id=summary["batch_id"],
+            data=performance_comparison,
+        )
+
         return {
             "batch_id": str(summary["batch_uuid"]),
             "internal_id": summary["batch_id"],
@@ -151,6 +193,7 @@ async def upload_pcap_batch(
             "processed_records": summary["processed_records"],
             "failed_records": summary["failed_records"],
             "summary": summary,
+            "performance_comparison": performance_comparison,
         }
 
     except Exception as exc:
@@ -182,6 +225,33 @@ def list_batches(
         stmt = stmt.offset(offset).limit(limit)
         batches = list(session.scalars(stmt).all())
         return [_format_batch(b) for b in batches]
+
+
+@router.get("/batches/performance/latest")
+def get_latest_batch_performance() -> Dict[str, Any]:
+    """Retrieve the latest E1 sequential vs multithreaded benchmark comparison."""
+    cached = _get_latest_cached_benchmark()
+    if cached is not None:
+        return cached
+    return {
+        "available": False,
+        "status": "unavailable",
+        "error": "No PCAP benchmark comparison has been recorded in this session yet.",
+    }
+
+
+@router.get("/batches/{batch_id}/performance")
+def get_batch_performance(batch_id: str) -> Dict[str, Any]:
+    """Retrieve E1 sequential vs multithreaded benchmark comparison for a batch."""
+    cached = _get_cached_benchmark(batch_id)
+    if cached is not None:
+        return cached
+    return {
+        "batch_id": batch_id,
+        "available": False,
+        "status": "unavailable",
+        "error": "Benchmark comparison metrics are unavailable for this batch.",
+    }
 
 
 @router.get("/batches/{batch_id}")
