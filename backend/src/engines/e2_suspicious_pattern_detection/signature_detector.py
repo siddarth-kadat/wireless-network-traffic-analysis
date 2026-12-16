@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from backend.src.common.logger import get_logger
 from backend.src.engines.e1_log_processing.log_processor import ProcessedRecord
-from .rule_evaluator import RuleEvaluator, extract_record_field
+from .rule_evaluator import RuleEvaluator, extract_record_field, is_protocol_compatible
 
 logger = get_logger(__name__)
 
@@ -48,23 +48,15 @@ class SignatureDetector:
         clean_rule_proto = (rule_protocol or "ANY").strip().upper()
         clean_rec_proto = str(rec_protocol or "UNKNOWN").strip().upper()
 
-        if clean_rule_proto not in ("ANY", "ALL", "*"):
-            # Check for protocol compatibility
-            # Allow 802.11 to match 802.11_MGMT, 802.11_DATA, 802.11_CTRL
-            proto_match = (
-                clean_rec_proto == clean_rule_proto
-                or (clean_rule_proto == "802.11" and clean_rec_proto.startswith("802.11"))
-                or (clean_rec_proto == "802.11" and clean_rule_proto.startswith("802.11"))
-            )
-            if not proto_match:
-                return False, {
-                    "algorithm": "A04_PATTERN_MATCHING",
-                    "protocol_matched": False,
-                    "expected_protocol": clean_rule_proto,
-                    "observed_protocol": clean_rec_proto,
-                    "reason": f"Protocol mismatch: expected '{clean_rule_proto}', observed '{clean_rec_proto}'",
-                    "matched": False,
-                }
+        if not is_protocol_compatible(clean_rule_proto, clean_rec_proto):
+            return False, {
+                "algorithm": "A04_PATTERN_MATCHING",
+                "protocol_matched": False,
+                "expected_protocol": clean_rule_proto,
+                "observed_protocol": clean_rec_proto,
+                "reason": f"Protocol mismatch: expected '{clean_rule_proto}', observed '{clean_rec_proto}'",
+                "matched": False,
+            }
 
         # 2. Evaluate condition
         matched, cond_evidence = self.evaluator.evaluate_condition(record, condition)

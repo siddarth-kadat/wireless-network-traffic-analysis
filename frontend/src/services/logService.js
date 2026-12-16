@@ -10,7 +10,7 @@ function normalizeLogItem(item) {
       ? item.packet_length
       : details.packet_length !== undefined && details.packet_length !== null
       ? details.packet_length
-      : details.captured_length ?? 0;
+      : details.captured_length ?? null;
 
   const srcIp =
     item.source_address && String(item.source_address).trim()

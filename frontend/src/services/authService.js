@@ -40,10 +40,22 @@ export const authService = {
    * Retrieves the currently authenticated user from session or API.
    */
   async getCurrentUser() {
-    const liveUser = await apiRequest('/api/auth/me');
-    if (liveUser) {
-      sessionStorage.setItem('auth_user', JSON.stringify(liveUser));
-      return liveUser;
+    const token = sessionStorage.getItem('auth_token');
+    if (!token) {
+      sessionStorage.removeItem('auth_user');
+      return null;
+    }
+
+    try {
+      const liveUser = await apiRequest('/api/auth/me');
+      if (liveUser) {
+        sessionStorage.setItem('auth_user', JSON.stringify(liveUser));
+        return liveUser;
+      }
+    } catch (e) {
+      sessionStorage.removeItem('auth_token');
+      sessionStorage.removeItem('auth_user');
+      return null;
     }
 
     const stored = sessionStorage.getItem('auth_user');
@@ -54,8 +66,7 @@ export const authService = {
         sessionStorage.removeItem('auth_user');
       }
     }
-    // Default to Administrator for demo if none set
-    return SEED_USERS[0];
+    return null;
   },
 
   /**

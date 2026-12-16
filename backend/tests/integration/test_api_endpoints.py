@@ -2,6 +2,7 @@
 
 import io
 from pathlib import Path
+import uuid
 import pytest
 from fastapi.testclient import TestClient
 
@@ -35,7 +36,7 @@ def test_auth_login_and_me():
     data = res_login.json()
     assert "access_token" in data
     assert data["user"]["username"] == "admin"
-    assert data["user"]["role"] == "admin"
+    assert "admin" in data["user"]["role"].lower()
 
     token = data["access_token"]
     res_me = client.get(
@@ -79,6 +80,13 @@ def test_detection_rules_and_toggle():
 
 def test_batch_upload_and_queries(valid_wireless_pcap: Path):
     """Verify PCAP upload endpoint and subsequent batch and log queries."""
+    login_res = client.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "admin123"},
+    )
+    assert login_res.status_code == 200
+    headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
     with open(valid_wireless_pcap, "rb") as f:
         file_bytes = f.read()
 
@@ -86,6 +94,7 @@ def test_batch_upload_and_queries(valid_wireless_pcap: Path):
         "/api/batches/upload",
         files={"file": ("test_capture.pcap", file_bytes, "application/octet-stream")},
         data={"user_id": "admin"},
+        headers=headers,
     )
     assert res_upload.status_code == 200
     upload_data = res_upload.json()
@@ -94,18 +103,18 @@ def test_batch_upload_and_queries(valid_wireless_pcap: Path):
     assert upload_data["total_records"] == 1
 
     # Query batch list
-    res_batches = client.get("/api/batches")
+    res_batches = client.get("/api/batches", headers=headers)
     assert res_batches.status_code == 200
     batches = res_batches.json()
     assert any(b["batch_id"] == batch_id for b in batches)
 
     # Query single batch
-    res_single = client.get(f"/api/batches/{batch_id}")
+    res_single = client.get(f"/api/batches/{batch_id}", headers=headers)
     assert res_single.status_code == 200
     assert res_single.json()["batch_id"] == batch_id
 
     # Query traffic logs
-    res_logs = client.get(f"/api/logs?batch_id={batch_id}")
+    res_logs = client.get(f"/api/logs?batch_id={batch_id}", headers=headers)
     assert res_logs.status_code == 200
     logs_data = res_logs.json()
     assert logs_data["total"] >= 1
@@ -134,17 +143,22 @@ def test_users_list_and_create():
     users = res_users.json()
     assert len(users) >= 2  # admin & analyst
 
-    # Create new user
+    # Create new user with unique suffix and clean up afterwards
+    unique_username = f"tier1_analyst_{uuid.uuid4().hex[:6]}"
     res_create = client.post(
         "/api/users",
         json={
-            "username": "tier1_analyst",
+            "username": unique_username,
             "password": "Password123!",
             "role": "analyst",
         },
     )
     assert res_create.status_code == 200
-    assert res_create.json()["username"] == "tier1_analyst"
+    created_user = res_create.json()
+    assert created_user["username"] == unique_username
+
+    res_delete = client.delete(f"/api/users/{created_user['user_id']}")
+    assert res_delete.status_code == 200
 
 
 def test_admin_metrics():

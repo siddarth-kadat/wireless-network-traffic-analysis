@@ -57,6 +57,23 @@ FIELD_ALIASES: Dict[str, str] = {
 }
 
 
+def is_protocol_compatible(
+    rule_protocol: Optional[str],
+    record_protocol: Optional[str],
+) -> bool:
+    """Checks whether a traffic record's protocol satisfies a rule's protocol scope."""
+    clean_rule_proto = (rule_protocol or "ANY").strip().upper()
+    if clean_rule_proto in ("", "ANY", "ALL", "*"):
+        return True
+
+    clean_rec_proto = str(record_protocol or "UNKNOWN").strip().upper()
+    return (
+        clean_rec_proto == clean_rule_proto
+        or (clean_rule_proto == "802.11" and clean_rec_proto.startswith("802.11"))
+        or (clean_rec_proto == "802.11" and clean_rule_proto.startswith("802.11"))
+    )
+
+
 def extract_record_field(
     record: Union[ProcessedRecord, Dict[str, Any]], field_path: str
 ) -> Tuple[bool, Any]:

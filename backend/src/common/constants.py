@@ -4,7 +4,9 @@ from enum import Enum
 from typing import Final
 
 # Supported File Formats and Magic Numbers
-SUPPORTED_EXTENSIONS: Final[tuple[str, ...]] = (".pcap", ".pcapng")
+SUPPORTED_EXTENSIONS: Final[tuple[str, ...]] = (".pcap", ".pcapng", ".cap")
+SUPPORTED_CSV_EXTENSIONS: Final[tuple[str, ...]] = (".csv",)
+ALL_SUPPORTED_UPLOAD_EXTENSIONS: Final[tuple[str, ...]] = (".pcap", ".pcapng", ".cap", ".csv")
 
 # PCAP 32-bit Magic Numbers
 PCAP_MAGIC_MICROSECONDS: Final[bytes] = b"\xa1\xb2\xc3\xd4"

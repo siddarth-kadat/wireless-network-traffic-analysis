@@ -167,8 +167,14 @@ def test_real_demo_pcap_upload_persists_all_entities(isolated_db, tmp_path: Path
         assert len(results) == 31 * 6
 
     # Verify API log query filters strictly by batch_id UUID
+    auth_hdr = f"Bearer {token}"
     logs_api_res = log_routes.get_traffic_logs(
-        batch_id=body["batch_id"], protocol=None, search=None, page=1, limit=200
+        batch_id=body["batch_id"],
+        protocol=None,
+        search=None,
+        page=1,
+        limit=200,
+        authorization=auth_hdr,
     )
     assert logs_api_res["total"] == 31
     assert len(logs_api_res["items"]) == 31
@@ -201,14 +207,24 @@ def test_real_demo_pcap_upload_persists_all_entities(isolated_db, tmp_path: Path
 
     # Protocol filter accuracy
     tcp_res = log_routes.get_traffic_logs(
-        batch_id=body["batch_id"], protocol="TCP", search=None, page=1, limit=200
+        batch_id=body["batch_id"],
+        protocol="TCP",
+        search=None,
+        page=1,
+        limit=200,
+        authorization=auth_hdr,
     )
     assert tcp_res["total"] == 3
     assert all(item["protocol"] == "TCP" for item in tcp_res["items"])
 
     # Nonexistent batch UUID must return 0 logs (not all logs)
     missing_res = log_routes.get_traffic_logs(
-        batch_id=str(uuid.uuid4()), protocol=None, search=None, page=1, limit=25
+        batch_id=str(uuid.uuid4()),
+        protocol=None,
+        search=None,
+        page=1,
+        limit=25,
+        authorization=auth_hdr,
     )
     assert missing_res["total"] == 0
 
@@ -217,6 +233,9 @@ def test_upload_fails_when_e3_persistence_fails(isolated_db, tmp_path: Path):
     """Ensure upload endpoint raises HTTPException if E3 fails to persist traffic logs."""
     pcap_copy = tmp_path / "demo_wireless_traffic.pcap"
     shutil.copyfile(DEMO_PCAP_PATH, pcap_copy)
+
+    login_res = auth_routes.login(auth_routes.LoginRequest(username="admin", password="admin123"))
+    auth_hdr = f"Bearer {login_res.access_token}"
 
     upload_file = UploadFile(
         filename="demo_wireless_traffic.pcap",
@@ -232,8 +251,8 @@ def test_upload_fails_when_e3_persistence_fails(isolated_db, tmp_path: Path):
             asyncio.run(
                 log_routes.upload_pcap_batch(
                     file=upload_file,
-                    user_id="admin",
-                    authorization=None,
+                    user_id=None,
+                    authorization=auth_hdr,
                 )
             )
 

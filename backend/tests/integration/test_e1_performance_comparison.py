@@ -106,11 +106,16 @@ def test_end_to_end_upload_and_performance_endpoints(
     """14. Tests PCAP upload returns real benchmark metrics and performance GET endpoints work."""
     client = TestClient(app)
 
+    login_res = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login_res.status_code == 200
+    headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
     file_bytes = multi_packet_pcap.read_bytes()
     res1 = client.post(
         "/api/batches/upload",
         files={"file": ("multi_traffic.pcap", file_bytes, "application/octet-stream")},
         data={"user_id": "admin"},
+        headers=headers,
     )
     assert res1.status_code == 200
     body1 = res1.json()
@@ -148,6 +153,7 @@ def test_end_to_end_upload_and_performance_endpoints(
         "/api/batches/upload",
         files={"file": ("multi_traffic_repeat.pcap", file_bytes, "application/octet-stream")},
         data={"user_id": "admin"},
+        headers=headers,
     )
     assert res2.status_code == 200
     body2 = res2.json()

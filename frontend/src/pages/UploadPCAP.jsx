@@ -42,15 +42,31 @@ export default function UploadPCAP() {
 
     if (!file) return;
 
-    const validExtensions = ['.pcap', '.pcapng', '.cap'];
-    const hasValidExt = validExtensions.some((ext) => file.name.toLowerCase().endsWith(ext));
+    const validExtensions = ['.pcap', '.pcapng', '.cap', '.csv'];
+    const lowerName = file.name.toLowerCase();
+    const hasValidExt = validExtensions.some((ext) => lowerName.endsWith(ext));
 
     if (!hasValidExt) {
       setErrorMessage(
-        `Invalid file extension "${file.name}". Supported capture formats: ${validExtensions.join(', ')}`
+        `Invalid file extension "${file.name}". Supported formats: ${validExtensions.join(', ')}`
       );
       setSelectedFile(null);
       return;
+    }
+
+    if (file.size === 0) {
+      setErrorMessage(`Selected file "${file.name}" is empty (0 bytes).`);
+      setSelectedFile(null);
+      return;
+    }
+
+    if (lowerName.endsWith('.csv') && file.type) {
+      const allowedCsvMimes = ['text/csv', 'application/csv', 'application/vnd.ms-excel', 'text/plain', 'application/octet-stream'];
+      if (!allowedCsvMimes.includes(file.type.toLowerCase())) {
+        setErrorMessage(`Unsupported MIME type "${file.type}" for CSV upload.`);
+        setSelectedFile(null);
+        return;
+      }
     }
 
     setSelectedFile(file);
@@ -147,12 +163,12 @@ export default function UploadPCAP() {
 
           <div className="space-y-1.5">
             <p className="text-base font-bold text-secondary">
-              Drag &amp; Drop PCAP Capture Here or{' '}
+              Drag &amp; Drop Traffic Capture or CSV File Here or{' '}
               <label className="text-primary hover:text-primary-hover cursor-pointer underline font-bold">
                 Browse Files
                 <input
                   type="file"
-                  accept=".pcap,.pcapng,.cap"
+                  accept=".pcap,.pcapng,.cap,.csv"
                   onChange={handleFileInput}
                   className="hidden"
                 />
@@ -160,7 +176,8 @@ export default function UploadPCAP() {
             </p>
             <p className="text-xs text-muted">
               Accepted formats: <span className="font-mono font-bold text-secondary">.pcap</span>,{' '}
-              <span className="font-mono font-bold text-secondary">.pcapng</span> (IEEE 802.11 Wireless Frames &amp; IP Packets)
+              <span className="font-mono font-bold text-secondary">.pcapng</span>,{' '}
+              <span className="font-mono font-bold text-secondary">.csv</span> (IEEE 802.11 Wireless Frames, IP Packets &amp; Structured CSV Logs)
             </p>
           </div>
 
@@ -168,6 +185,9 @@ export default function UploadPCAP() {
             <div className="mt-2 p-3 rounded-md bg-white border border-border flex items-center gap-3 text-xs text-secondary">
               <FileCheck className="w-5 h-5 text-primary" />
               <span className="font-bold">{selectedFile.name}</span>
+              <span className="px-2 py-0.5 rounded bg-subtle border border-border font-mono font-bold uppercase text-[11px]">
+                {selectedFile.name.split('.').pop()}
+              </span>
               <span className="text-muted">({formatFileSize(selectedFile.size)})</span>
             </div>
           )}
@@ -210,12 +230,26 @@ export default function UploadPCAP() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-primary font-bold text-base">
                 <CheckCircle2 className="w-5 h-5 text-primary" />
-                <span>PCAP Capture File Successfully Processed</span>
+                <span>
+                  {String(resultBatch.file_format).toLowerCase() === 'csv'
+                    ? 'CSV Traffic Log File Successfully Processed'
+                    : 'PCAP Capture File Successfully Processed'}
+                </span>
               </div>
               <StatusBadge value={resultBatch.processing_status} />
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-md bg-white border border-border">
+                <span className="text-muted block text-[11px]">FILE NAME</span>
+                <span className="text-secondary font-bold truncate block mt-0.5" title={resultBatch.file_name}>
+                  {resultBatch.file_name}
+                </span>
+              </div>
+              <div className="p-3 rounded-md bg-white border border-border">
+                <span className="text-muted block text-[11px]">FORMAT</span>
+                <span className="text-secondary font-bold uppercase mt-0.5 block">{resultBatch.file_format}</span>
+              </div>
               <div className="p-3 rounded-md bg-white border border-border">
                 <span className="text-muted block text-[11px]">BATCH ID</span>
                 <span className="text-secondary font-bold font-mono truncate block mt-0.5" title={resultBatch.batch_id}>
@@ -223,19 +257,23 @@ export default function UploadPCAP() {
                 </span>
               </div>
               <div className="p-3 rounded-md bg-white border border-border">
-                <span className="text-muted block text-[11px]">CAPTURE FORMAT</span>
-                <span className="text-secondary font-bold uppercase mt-0.5 block">{resultBatch.file_format}</span>
-              </div>
-              <div className="p-3 rounded-md bg-white border border-border">
                 <span className="text-muted block text-[11px]">TOTAL RECORDS</span>
                 <span className="text-primary font-extrabold mt-0.5 block">{resultBatch.total_records}</span>
               </div>
               <div className="p-3 rounded-md bg-white border border-border">
-                <span className="text-muted block text-[11px]">PROCESSED RECORDS</span>
-                <span className="text-secondary font-extrabold mt-0.5 block">{resultBatch.processed_records}</span>
+                <span className="text-muted block text-[11px]">ACCEPTED / PROCESSED</span>
+                <span className="text-secondary font-extrabold mt-0.5 block">
+                  {resultBatch.accepted_rows ?? resultBatch.processed_records}
+                </span>
               </div>
               <div className="p-3 rounded-md bg-white border border-border">
-                <span className="text-muted block text-[11px]">PERSISTED TRAFFIC RECORDS</span>
+                <span className="text-muted block text-[11px]">REJECTED / FAILED</span>
+                <span className={`font-extrabold mt-0.5 block ${(resultBatch.rejected_rows ?? resultBatch.failed_records ?? 0) > 0 ? 'text-error' : 'text-secondary'}`}>
+                  {resultBatch.rejected_rows ?? resultBatch.failed_records ?? 0}
+                </span>
+              </div>
+              <div className="p-3 rounded-md bg-white border border-border">
+                <span className="text-muted block text-[11px]">STORED TRAFFIC LOGS</span>
                 <span className="text-primary font-extrabold mt-0.5 block">
                   {resultBatch.logs_stored ?? resultBatch.persisted_records ?? resultBatch.summary?.logs_stored ?? 0}
                 </span>
@@ -243,7 +281,7 @@ export default function UploadPCAP() {
               <div className="p-3 rounded-md bg-white border border-border">
                 <span className="text-muted block text-[11px]">DETECTION RESULTS</span>
                 <span className="text-secondary font-extrabold mt-0.5 block">
-                  {resultBatch.detection_results_count ?? resultBatch.summary?.detection_results_stored ?? resultBatch.summary?.rules_evaluated ?? 0}
+                  {resultBatch.detection_results_stored ?? resultBatch.detection_results_count ?? resultBatch.summary?.detection_results_stored ?? 0}
                 </span>
               </div>
               <div className="p-3 rounded-md bg-white border border-border">
@@ -255,10 +293,24 @@ export default function UploadPCAP() {
               <div className="p-3 rounded-md bg-white border border-border">
                 <span className="text-muted block text-[11px]">PROCESSING ERRORS</span>
                 <span className="text-secondary font-extrabold mt-0.5 block">
-                  {resultBatch.errors_stored ?? resultBatch.processing_errors_count ?? resultBatch.summary?.errors_stored ?? resultBatch.failed_records ?? 0}
+                  {resultBatch.errors_stored ?? resultBatch.processing_errors_count ?? resultBatch.summary?.errors_stored ?? 0}
                 </span>
               </div>
             </div>
+
+            {Array.isArray(resultBatch.validation_errors) && resultBatch.validation_errors.length > 0 && (
+              <div className="p-3.5 rounded-md bg-white border border-error/30 text-xs space-y-1.5">
+                <div className="font-bold text-error flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4" />
+                  <span>Rejected Row Validation Errors ({resultBatch.validation_errors.length} shown):</span>
+                </div>
+                <ul className="list-disc pl-5 text-muted space-y-0.5 max-h-32 overflow-y-auto font-mono text-[11px]">
+                  {resultBatch.validation_errors.map((errText, idx) => (
+                    <li key={idx}>{errText}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <div className="pt-3 flex flex-col sm:flex-row items-center justify-end gap-3">
               <button

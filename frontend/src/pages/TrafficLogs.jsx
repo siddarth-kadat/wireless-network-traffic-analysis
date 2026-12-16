@@ -216,11 +216,14 @@ export default function TrafficLogs() {
     {
       key: 'packet_length',
       label: 'LENGTH',
-      render: (row) => (
-        <span className="font-mono text-secondary font-medium whitespace-nowrap">
-          {row.packet_length ?? row.log_details?.packet_length ?? 0} B
-        </span>
-      ),
+      render: (row) => {
+        const len = row.packet_length ?? row.log_details?.packet_length;
+        return (
+          <span className="font-mono text-secondary font-medium whitespace-nowrap">
+            {len !== null && len !== undefined ? `${len} B` : <span className="text-muted italic font-sans">N/A</span>}
+          </span>
+        );
+      },
     },
     {
       key: 'ssid',
@@ -410,10 +413,17 @@ export default function TrafficLogs() {
             <div className="p-3.5 rounded-md bg-subtle border border-border">
               <span className="text-muted block text-[11px]">PACKET LENGTH</span>
               <p className="text-secondary font-bold font-mono text-sm mt-0.5">
-                {selectedLog.packet_length ?? selectedLog.log_details?.packet_length ?? 0} Bytes
+                {(selectedLog.packet_length ?? selectedLog.log_details?.packet_length) !== null &&
+                (selectedLog.packet_length ?? selectedLog.log_details?.packet_length) !== undefined
+                  ? `${selectedLog.packet_length ?? selectedLog.log_details?.packet_length} Bytes`
+                  : 'N/A'}
               </p>
               <p className="text-muted text-[11px]">
-                Captured: {selectedLog.log_details?.captured_length ?? selectedLog.packet_length ?? 0} B
+                Captured:{' '}
+                {(selectedLog.log_details?.captured_length ?? selectedLog.packet_length) !== null &&
+                (selectedLog.log_details?.captured_length ?? selectedLog.packet_length) !== undefined
+                  ? `${selectedLog.log_details?.captured_length ?? selectedLog.packet_length} B`
+                  : 'N/A'}
               </p>
             </div>
             <div className="p-3.5 rounded-md bg-subtle border border-border">

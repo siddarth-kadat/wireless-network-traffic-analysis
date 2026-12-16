@@ -26,7 +26,7 @@ from .models import (
     DetectionRuleDefinition,
 )
 from .pattern_identifier import PatternIdentifier
-from .rule_evaluator import RuleEvaluator, extract_record_field
+from .rule_evaluator import RuleEvaluator, extract_record_field, is_protocol_compatible
 from .rule_loader import RuleLoader
 from .signature_detector import SignatureDetector
 from .statistical_detector import StatisticalDetector
@@ -138,6 +138,38 @@ class SuspiciousPatternDetectionEngine:
         threshold_val: Optional[float] = rule.threshold_value
         evidence: Dict[str, Any] = {}
 
+        if not is_protocol_compatible(rule.protocol, protocol):
+            evidence = {
+                "algorithm": algo.value,
+                "protocol_matched": False,
+                "expected_protocol": rule.protocol,
+                "observed_protocol": protocol or "UNKNOWN",
+                "reason": (
+                    f"Protocol mismatch: rule expects '{rule.protocol}', "
+                    f"observed '{protocol or 'UNKNOWN'}'"
+                ),
+                "matched": False,
+            }
+            return DetectionOutcome(
+                result_uuid=result_uuid,
+                log_uuid=str(log_uuid),
+                rule_id=rule.rule_id,
+                rule_name=rule.rule_name,
+                rule_match_status=False,
+                observed_value=None,
+                threshold_value=threshold_val,
+                detection_evidence=evidence,
+                detection_time=detection_time,
+                suspicious_activity=rule.suspicious_activity,
+                severity=rule.severity,
+                source_address=src_addr,
+                destination_address=dst_addr,
+                source_mac=src_mac,
+                destination_mac=dst_mac,
+                protocol=protocol,
+                log_details=log_details if isinstance(log_details, dict) else None,
+            )
+
         try:
             # ---------------------------------------------------------------
             # A04: Rule-Based Pattern Matching
@@ -153,20 +185,43 @@ class SuspiciousPatternDetectionEngine:
             # A05: Sliding Window Threshold Detection
             # ---------------------------------------------------------------
             elif algo == DetectionAlgorithm.A05_SLIDING_WINDOW:
-                threshold = rule.threshold_value or 30.0
-                window_sec = rule.time_window_seconds or 60
-                group_field = rule.parsed_condition.get("group_by", "source_address")
-                matched, obs, thresh, evidence = (
-                    self.threshold_detector.evaluate_sliding_window_threshold(
-                        record=record,
-                        threshold=threshold,
-                        window_seconds=window_sec,
-                        group_by_field=group_field,
-                        rule_id=rule.rule_id,
-                    )
+                cond_target_field = (
+                    rule.parsed_condition.get("target_field")
+                    or rule.parsed_condition.get("field")
                 )
-                observed_val = obs
-                threshold_val = thresh
+                missing_required = False
+                if cond_target_field:
+                    found_tf, val_tf = extract_record_field(record, str(cond_target_field))
+                    missing_required = (
+                        not found_tf
+                        or val_tf is None
+                        or (isinstance(val_tf, str) and not val_tf.strip())
+                    )
+
+                if missing_required:
+                    matched = False
+                    evidence = {
+                        "algorithm": "A05_SLIDING_WINDOW",
+                        "required_field": cond_target_field,
+                        "field_found": False,
+                        "reason": f"Required field '{cond_target_field}' is missing or unavailable in record.",
+                        "matched": False,
+                    }
+                else:
+                    threshold = rule.threshold_value or 30.0
+                    window_sec = rule.time_window_seconds or 60
+                    group_field = rule.parsed_condition.get("group_by", "source_address")
+                    matched, obs, thresh, evidence = (
+                        self.threshold_detector.evaluate_sliding_window_threshold(
+                            record=record,
+                            threshold=threshold,
+                            window_seconds=window_sec,
+                            group_by_field=group_field,
+                            rule_id=rule.rule_id,
+                        )
+                    )
+                    observed_val = obs
+                    threshold_val = thresh
 
             # ---------------------------------------------------------------
             # A06: Rate and Ratio Analysis

@@ -5,6 +5,7 @@ record normalization, bounded concurrency, and pipeline orchestration.
 """
 
 from .concurrent_processor import ConcurrentProcessor, ConcurrencyStats
+from .csv_parser import CsvHeaderValidationResult, CsvParseOutcome, CsvParser
 from .log_ingestion import IngestedFileMetadata, IngestionBatch, LogIngestion
 from .log_parser import ParsedPacket, PcapParser
 from .log_processor import (
@@ -31,6 +32,9 @@ __all__ = [
     "LogIngestion",
     "IngestedFileMetadata",
     "IngestionBatch",
+    "CsvParser",
+    "CsvParseOutcome",
+    "CsvHeaderValidationResult",
     "LogValidator",
     "ValidationResult",
     "PcapParser",

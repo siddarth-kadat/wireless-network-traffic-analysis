@@ -79,3 +79,24 @@ def test_validate_truncated_packet_stream(truncated_pcap: Path) -> None:
     assert result.status == ValidationStatus.PARTIALLY_READABLE
     assert any("truncated" in w.lower() for w in result.warnings)
 
+
+def test_validate_valid_cap_and_invalid_netmon_cap(
+    valid_ethernet_pcap: Path, temp_dir: Path
+) -> None:
+    """Valid libpcap .cap files pass LogValidator, while non-libpcap .cap magic headers fail cleanly."""
+    valid_cap = temp_dir / "capture.cap"
+    valid_cap.write_bytes(valid_ethernet_pcap.read_bytes())
+
+    validator = LogValidator()
+    valid_res = validator.validate(valid_cap)
+    assert valid_res.is_valid is True
+    assert valid_res.file_format == "cap"
+    assert valid_res.packet_count_estimate == 5
+
+    netmon_cap = temp_dir / "netmon.cap"
+    netmon_cap.write_bytes(b"GMBU" + b"\x00" * 64)
+    invalid_res = validator.validate(netmon_cap)
+    assert invalid_res.is_valid is False
+    assert invalid_res.status == ValidationStatus.UNSUPPORTED_FORMAT
+    assert any("magic" in err.lower() for err in invalid_res.errors)
+

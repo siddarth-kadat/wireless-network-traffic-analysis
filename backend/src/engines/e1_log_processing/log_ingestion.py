@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Union
 
 from ...common.configuration import settings
-from ...common.constants import SUPPORTED_EXTENSIONS
+from ...common.constants import SUPPORTED_CSV_EXTENSIONS, SUPPORTED_EXTENSIONS
 from ...common.exceptions import (
     FileAccessError,
     FileSizeLimitExceededError,
@@ -147,7 +147,10 @@ class LogIngestion:
 
         batch_uuid = batch_id or str(uuid.uuid4())
         ext = valid_path.suffix.lower()
-        file_format = ext.lstrip(".") if ext in SUPPORTED_EXTENSIONS else "unknown"
+        if ext in SUPPORTED_EXTENSIONS or ext in SUPPORTED_CSV_EXTENSIONS or ext == ".cap":
+            file_format = ext.lstrip(".")
+        else:
+            file_format = "unknown"
 
         sha256_hash = self._compute_sha256(valid_path)
         modified_time = datetime.fromtimestamp(

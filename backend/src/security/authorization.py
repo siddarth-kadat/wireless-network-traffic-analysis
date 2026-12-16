@@ -37,10 +37,56 @@ def get_current_user(
     return User(user_id=1, username="admin", role="Network Administrator")
 
 
+def is_admin_user(user: User) -> bool:
+    """Returns True if the user holds an administrator role."""
+    role = (user.role or "").lower()
+    return "admin" in role
+
+
+def authenticate_bearer_header(authorization: Optional[str], db: Session) -> User:
+    """Strictly validates a Bearer JWT token from Authorization header against DB users.
+
+    Raises:
+        HTTPException(401): If header is missing, malformed, invalid/expired, or user does not exist.
+    """
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required: missing or invalid Bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required: empty Bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    payload = decode_access_token(token)
+    if not payload or "sub" not in payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication failed: invalid or expired access token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user_repo = UserRepository(db)
+    user = user_repo.get_by_username(str(payload["sub"]))
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication failed: user account not found.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return user
+
+
 def require_admin(current_user: User = Depends(get_current_user)) -> User:
     """Ensures current user possesses Network Administrator privileges."""
-    role = (current_user.role or "").lower()
-    if "admin" not in role:
+    if not is_admin_user(current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden: Requires Network Administrator privileges",

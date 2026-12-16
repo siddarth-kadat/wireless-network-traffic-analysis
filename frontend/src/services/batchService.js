@@ -37,15 +37,25 @@ export const batchService = {
   },
 
   /**
-   * Upload a PCAP/PCAPNG capture file to the backend for E1-E4 processing and PostgreSQL persistence.
+   * Upload a PCAP/PCAPNG/CSV traffic file to the backend for E1-E4 processing and PostgreSQL persistence.
    */
   async uploadBatch(file, userId, onProgress) {
     // Basic validation
-    if (!file) throw new Error('No capture file selected.');
-    const validExts = ['.pcap', '.pcapng', '.cap'];
-    const hasValidExt = validExts.some((ext) => file.name.toLowerCase().endsWith(ext));
+    if (!file) throw new Error('No capture or CSV file selected.');
+    const validExts = ['.pcap', '.pcapng', '.cap', '.csv'];
+    const lowerName = file.name.toLowerCase();
+    const hasValidExt = validExts.some((ext) => lowerName.endsWith(ext));
     if (!hasValidExt) {
       throw new Error(`Invalid file format. Supported formats: ${validExts.join(', ')}`);
+    }
+    if (file.size === 0) {
+      throw new Error(`Selected file "${file.name}" is empty (0 bytes).`);
+    }
+    if (lowerName.endsWith('.csv') && file.type) {
+      const allowedCsvMimes = ['text/csv', 'application/csv', 'application/vnd.ms-excel', 'text/plain', 'application/octet-stream'];
+      if (!allowedCsvMimes.includes(file.type.toLowerCase())) {
+        throw new Error(`Invalid MIME type "${file.type}" for CSV file "${file.name}".`);
+      }
     }
 
     const formData = new FormData();

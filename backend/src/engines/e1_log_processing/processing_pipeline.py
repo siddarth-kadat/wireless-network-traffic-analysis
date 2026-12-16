@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from ...common.constants import ProcessingStatus, ValidationStatus
 from ...common.logger import get_logger
 from .concurrent_processor import ConcurrentProcessor
+from .csv_parser import CsvParser
 from .log_ingestion import IngestedFileMetadata, LogIngestion
 from .log_parser import ParsedPacket, PcapParser
 from .log_processor import (
@@ -111,6 +112,7 @@ class E1ProcessingPipeline:
         self.ingestion = LogIngestion(max_file_size_bytes=max_file_size_bytes)
         self.validator = LogValidator(check_packet_integrity=check_packet_integrity)
         self.parser = PcapParser()
+        self.csv_parser = CsvParser()
         self.concurrent_processor = ConcurrentProcessor(max_workers=max_workers)
 
     def process_packets_sequential(
@@ -342,51 +344,69 @@ class E1ProcessingPipeline:
             )
             return det_out, stor_out, [], None
 
-        # Step 2: Validation
-        val_res = self.validator.validate(metadata)
-        validation_status = val_res.status
-        errors.extend(val_res.errors)
-        warnings.extend(val_res.warnings)
-
-        if not val_res.is_valid:
-            logger.error("File '%s' failed validation: %s", file_name, val_res.errors)
-            det_out, stor_out = self._build_failure_outputs(
-                assigned_batch_id,
-                file_name,
-                file_format,
-                file_size,
-                start_iso,
-                start_wall,
-                validation_status,
-                errors,
-                warnings,
-                user_id,
+        # Step 2-4: Branch between CSV ingestion/parsing vs PCAP/PCAPNG pipeline
+        if metadata.file_format == "csv":
+            csv_outcome = self.csv_parser.process_file(
+                metadata.file_path, batch_id=assigned_batch_id
             )
-            return det_out, stor_out, [], None
+            validation_status = csv_outcome.validation_status
+            errors.extend(csv_outcome.file_errors)
+            warnings.extend(csv_outcome.warnings)
+            processed_records = csv_outcome.records
+            processing_errors = csv_outcome.errors
+            counters = csv_outcome.counters
 
-        # Step 3 & 4: Parsing and Concurrent Processing
-        try:
-            packet_stream = self.parser.parse_file(metadata.file_path)
-            for parsed_pkt in packet_stream:
-                parsed_packets.append(parsed_pkt)
-        except Exception as exc:
-            err_msg = f"Parsing pipeline interrupted: {str(exc)}"
-            errors.append(err_msg)
-            logger.error("Parsing failure on file '%s': %s", file_name, exc)
+            if not csv_outcome.is_valid_file and not processed_records:
+                # Preserve row-level errors in summary.errors for clear API reporting
+                for row_err in processing_errors[:20]:
+                    errors.append(row_err.error_message)
+                logger.error("CSV '%s' failed validation: %s", file_name, errors)
+        else:
+            # Step 2: PCAP/PCAPNG Validation
+            val_res = self.validator.validate(metadata)
+            validation_status = val_res.status
+            errors.extend(val_res.errors)
+            warnings.extend(val_res.warnings)
 
-        if parsed_packets:
-            try:
-                batch_proc_result = self.process_packets_concurrent(
-                    parsed_packets=parsed_packets,
-                    batch_id=assigned_batch_id,
+            if not val_res.is_valid:
+                logger.error("File '%s' failed validation: %s", file_name, val_res.errors)
+                det_out, stor_out = self._build_failure_outputs(
+                    assigned_batch_id,
+                    file_name,
+                    file_format,
+                    file_size,
+                    start_iso,
+                    start_wall,
+                    validation_status,
+                    errors,
+                    warnings,
+                    user_id,
                 )
-                processed_records = batch_proc_result.records
-                processing_errors = batch_proc_result.errors
-                counters = batch_proc_result.counters
+                return det_out, stor_out, [], None
+
+            # Step 3 & 4: PCAP Parsing and Concurrent Processing
+            try:
+                packet_stream = self.parser.parse_file(metadata.file_path)
+                for parsed_pkt in packet_stream:
+                    parsed_packets.append(parsed_pkt)
             except Exception as exc:
-                err_msg = f"Concurrent processing interrupted: {str(exc)}"
+                err_msg = f"Parsing pipeline interrupted: {str(exc)}"
                 errors.append(err_msg)
-                logger.error("Concurrent processing failure on file '%s': %s", file_name, exc)
+                logger.error("Parsing failure on file '%s': %s", file_name, exc)
+
+            if parsed_packets:
+                try:
+                    batch_proc_result = self.process_packets_concurrent(
+                        parsed_packets=parsed_packets,
+                        batch_id=assigned_batch_id,
+                    )
+                    processed_records = batch_proc_result.records
+                    processing_errors = batch_proc_result.errors
+                    counters = batch_proc_result.counters
+                except Exception as exc:
+                    err_msg = f"Concurrent processing interrupted: {str(exc)}"
+                    errors.append(err_msg)
+                    logger.error("Concurrent processing failure on file '%s': %s", file_name, exc)
 
         end_wall = time.time()
         end_iso = datetime.now(timezone.utc).isoformat()

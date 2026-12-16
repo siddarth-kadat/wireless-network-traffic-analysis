@@ -212,9 +212,9 @@ class EngineCoordinator:
                 user_id=str(resolved_user_id),
             )
 
-            # Isolated E1 Sequential vs Multithreaded Benchmark (no DB/E2/E4 side effects)
+            # Isolated E1 Sequential vs Multithreaded Benchmark (PCAP/PCAPNG only, no DB/E2/E4 side effects)
             performance_comparison: Optional[Dict[str, Any]] = None
-            if include_benchmark:
+            if include_benchmark and parsed_packets:
                 try:
                     prod_e1_ms = (
                         prod_batch_result.execution_time_seconds * 1000.0
@@ -261,6 +261,40 @@ class EngineCoordinator:
                 payload=e1_detection_out.summary.to_dict(),
                 message=f"E1 processed {len(e1_detection_out.records)} records.",
             )
+
+            # Guard for completely invalid CSV files (do not persist bogus empty batch)
+            file_fmt = str(e1_storage_out.batch_metadata.get("file_format", "pcap")).lower()
+            if file_fmt == "csv" and proc_pkts == 0:
+                elapsed = time.time() - start_time
+                validation_errs = list(e1_detection_out.summary.errors)
+                if not validation_errs and e1_storage_out.errors:
+                    validation_errs = [
+                        str(e.get("error_message", "")) for e in e1_storage_out.errors[:50]
+                    ]
+                return {
+                    "batch_id": None,
+                    "batch_uuid": assigned_batch_uuid,
+                    "user_id": resolved_user_id,
+                    "file_name": file_path_obj.name,
+                    "file_format": file_fmt,
+                    "processing_status": "FAILED",
+                    "total_records": total_pkts,
+                    "processed_records": 0,
+                    "failed_records": failed_pkts,
+                    "accepted_rows": 0,
+                    "rejected_rows": failed_pkts,
+                    "logs_stored": 0,
+                    "errors_stored": 0,
+                    "rules_evaluated": 0,
+                    "detection_results_stored": 0,
+                    "e3_storage_failures": 0,
+                    "suspicious_matches": 0,
+                    "alerts_generated": 0,
+                    "persistence_verified": False,
+                    "validation_errors": validation_errs,
+                    "duration_seconds": round(elapsed, 3),
+                    "performance_comparison": None,
+                }
 
             # ------------------------------------------------------------------
             # Phase 2: E3 Batch & Log Storage
@@ -395,6 +429,12 @@ class EngineCoordinator:
                 proc_pkts == 0 or verified_logs_count > 0
             )
 
+            validation_errors: List[str] = list(e1_detection_out.summary.errors)
+            for err_rec in e1_storage_out.errors[:50]:
+                msg = str(err_rec.get("error_message", "")).strip()
+                if msg and msg not in validation_errors:
+                    validation_errors.append(msg)
+
             summary_dict = {
                 "batch_id": internal_batch_id,
                 "batch_uuid": assigned_batch_uuid,
@@ -405,6 +445,8 @@ class EngineCoordinator:
                 "total_records": total_pkts,
                 "processed_records": proc_pkts,
                 "failed_records": failed_pkts,
+                "accepted_rows": proc_pkts,
+                "rejected_rows": failed_pkts,
                 "logs_stored": verified_logs_count,
                 "errors_stored": verified_errors_count,
                 "rules_evaluated": total_evaluated,
@@ -413,6 +455,7 @@ class EngineCoordinator:
                 "suspicious_matches": total_matched,
                 "alerts_generated": verified_alerts_count,
                 "persistence_verified": persistence_verified,
+                "validation_errors": validation_errors[:50],
                 "duration_seconds": round(elapsed, 3),
                 "performance_comparison": performance_comparison,
             }

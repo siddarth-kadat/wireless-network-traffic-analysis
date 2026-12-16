@@ -15,19 +15,28 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile, status
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
+from backend.src.common.configuration import settings
 from backend.src.common.logger import get_logger
 from backend.src.coordination.engine_coordinator import default_engine_coordinator
 from backend.src.database.connection import SessionLocal
-from backend.src.database.models import Log_Batch, Processing_Error, Traffic_Log
-from backend.src.security.authentication import decode_access_token
+from backend.src.database.models import Log_Batch, Processing_Error, Traffic_Log, User
+from backend.src.security.authorization import authenticate_bearer_header, is_admin_user
 from backend.src.security.input_sanitization import sanitize_filename
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api", tags=["Batches & Traffic Logs"])
 
-ALLOWED_EXTENSIONS = {".pcap", ".pcapng", ".cap"}
+ALLOWED_EXTENSIONS = {".pcap", ".pcapng", ".cap", ".csv"}
+ALLOWED_CSV_MIME_TYPES = {
+    "text/csv",
+    "application/csv",
+    "application/vnd.ms-excel",
+    "text/plain",
+    "application/octet-stream",
+}
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 UPLOAD_DIR = PROJECT_ROOT / "data" / "uploads"
 
@@ -65,6 +74,50 @@ def _get_latest_cached_benchmark() -> Optional[Dict[str, Any]]:
         return None
 
 
+def _get_authenticated_user(authorization: Optional[str]) -> User:
+    """Validates Bearer JWT strictly without fallback to default accounts."""
+    with SessionLocal() as session:
+        return authenticate_bearer_header(authorization, session)
+
+
+def _lookup_batch_by_identifier(session: Session, batch_identifier: str) -> Optional[Log_Batch]:
+    """Resolves a Log_Batch by external UUID string or internal integer primary key."""
+    clean_id = batch_identifier.strip()
+    try:
+        b_uuid = uuid.UUID(clean_id)
+        batch = session.scalars(
+            select(Log_Batch).where(Log_Batch.batch_uuid == b_uuid)
+        ).first()
+        if batch:
+            return batch
+    except (ValueError, TypeError):
+        pass
+
+    if clean_id.isdigit():
+        return session.get(Log_Batch, int(clean_id))
+    return None
+
+
+def _resolve_accessible_batch(
+    session: Session, batch_identifier: str, current_user: User
+) -> Log_Batch:
+    """Resolves a batch by UUID or integer ID and enforces admin/owner access."""
+    batch = _lookup_batch_by_identifier(session, batch_identifier)
+    if not batch:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Batch '{batch_identifier}' not found.",
+        )
+
+    if not is_admin_user(current_user) and batch.user_id != current_user.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: You do not have permission to access this batch.",
+        )
+
+    return batch
+
+
 def _format_batch(b: Log_Batch) -> Dict[str, Any]:
     return {
         "batch_id": str(b.batch_uuid),
@@ -99,7 +152,7 @@ def _format_log(
     raw_pkt_len = details_dict.get("packet_length")
     if raw_pkt_len is None:
         raw_pkt_len = details_dict.get("captured_length")
-    packet_length = raw_pkt_len if raw_pkt_len is not None else 0
+    packet_length = raw_pkt_len
 
     ssid = wireless.get("ssid") if wireless.get("ssid") is not None else details_dict.get("ssid")
     bssid = wireless.get("bssid") if wireless.get("bssid") is not None else details_dict.get("bssid")
@@ -154,23 +207,26 @@ async def upload_pcap_batch(
     user_id: Optional[str] = Form(None),
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
-    """Uploads and processes a PCAP/PCAPNG capture file through all 4 engines."""
+    """Uploads and processes a PCAP, PCAPNG, CAP, or CSV traffic file through all 4 engines."""
+    current_user = _get_authenticated_user(authorization)
+    effective_user_id: int = current_user.user_id
+
     clean_filename = sanitize_filename(file.filename or "capture.pcap")
     ext = Path(clean_filename).suffix.lower()
 
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported file format '{ext}'. Allowed: {', '.join(ALLOWED_EXTENSIONS)}",
+            detail=f"Unsupported file format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
         )
 
-    # Prefer authenticated JWT user context if provided and valid
-    effective_user_id: Optional[Any] = user_id
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(" ", 1)[1].strip()
-        payload = decode_access_token(token)
-        if payload:
-            effective_user_id = payload.get("user_id") or payload.get("sub") or effective_user_id
+    if ext == ".csv" and file.content_type:
+        mime = file.content_type.split(";")[0].strip().lower()
+        if mime and mime not in ALLOWED_CSV_MIME_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid MIME type '{mime}' for CSV file.",
+            )
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     temp_dir = UPLOAD_DIR / uuid.uuid4().hex[:8]
@@ -178,13 +234,31 @@ async def upload_pcap_batch(
     temp_target = temp_dir / clean_filename
 
     try:
+        max_bytes = settings.max_file_size_bytes
+        bytes_written = 0
+        chunk_size = 64 * 1024
         with open(temp_target, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while True:
+                chunk = file.file.read(chunk_size)
+                if not chunk:
+                    break
+                bytes_written += len(chunk)
+                if bytes_written > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Uploaded file '{clean_filename}' exceeds maximum allowed size ({max_bytes} bytes).",
+                    )
+                buffer.write(chunk)
 
-        file_size = temp_target.stat().st_size
+        if bytes_written == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Uploaded file '{clean_filename}' is empty (0 bytes).",
+            )
+
         logger.info(
-            "PCAP Upload received: file='%s' (temp='%s', size=%d bytes), user_id=%s",
-            clean_filename, temp_target.name, file_size, effective_user_id
+            "Capture Upload received: file='%s' (ext='%s', size=%d bytes), user_id=%s",
+            clean_filename, ext, bytes_written, effective_user_id
         )
 
         # Execute coordinated end-to-end pipeline (E1 -> E3 -> E2 -> E4 -> E3)
@@ -194,18 +268,21 @@ async def upload_pcap_batch(
         )
 
         if summary.get("processing_status") == "FAILED" or not summary.get("persistence_verified", False):
+            val_errs = summary.get("validation_errors") or []
+            err_suffix = f" Details: {'; '.join(val_errs[:5])}" if val_errs else ""
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=(
-                    f"PCAP processing/persistence failed for '{clean_filename}': "
+                    f"File processing/persistence failed for '{clean_filename}': "
                     f"status={summary.get('processing_status')}, "
                     f"total_records={summary.get('total_records', 0)}, "
-                    f"logs_stored={summary.get('logs_stored', 0)}."
+                    f"logs_stored={summary.get('logs_stored', 0)}.{err_suffix}"
                 ),
             )
 
         logger.info(
-            "PCAP Batch processed and persisted successfully: batch_uuid=%s, total=%d, processed=%d, failed=%d, stored=%d, results=%d, alerts=%d",
+            "Batch processed and persisted successfully: format=%s, batch_uuid=%s, total=%d, processed=%d, failed=%d, stored=%d, results=%d, alerts=%d",
+            summary.get("file_format"),
             summary.get("batch_uuid"),
             summary.get("total_records", 0),
             summary.get("processed_records", 0),
@@ -216,14 +293,16 @@ async def upload_pcap_batch(
         )
 
         performance_comparison = summary.get("performance_comparison")
-        _store_benchmark_result(
-            batch_uuid=str(summary["batch_uuid"]),
-            internal_id=summary["batch_id"],
-            data=performance_comparison,
-        )
+        if performance_comparison is not None:
+            _store_benchmark_result(
+                batch_uuid=str(summary["batch_uuid"]),
+                internal_id=summary["batch_id"],
+                data=performance_comparison,
+            )
 
         return {
             "batch_id": str(summary["batch_uuid"]),
+            "batch_uuid": str(summary["batch_uuid"]),
             "internal_id": summary["batch_id"],
             "user_id": summary["user_id"],
             "file_name": summary["file_name"],
@@ -233,14 +312,19 @@ async def upload_pcap_batch(
             "total_records": summary["total_records"],
             "processed_records": summary["processed_records"],
             "failed_records": summary["failed_records"],
+            "accepted_rows": summary.get("accepted_rows", summary["processed_records"]),
+            "rejected_rows": summary.get("rejected_rows", summary["failed_records"]),
             "logs_stored": summary["logs_stored"],
             "persisted_records": summary["logs_stored"],
+            "errors_stored": summary["errors_stored"],
+            "processing_errors_count": summary["errors_stored"],
+            "rules_evaluated": summary["rules_evaluated"],
+            "detection_results_stored": summary["detection_results_stored"],
             "detection_results_count": summary["detection_results_stored"],
             "suspicious_matches": summary["suspicious_matches"],
             "alerts_generated": summary["alerts_generated"],
-            "errors_stored": summary["errors_stored"],
-            "processing_errors_count": summary["errors_stored"],
             "persistence_verified": summary["persistence_verified"],
+            "validation_errors": summary.get("validation_errors", []),
             "summary": summary,
             "performance_comparison": performance_comparison,
         }
@@ -272,10 +356,14 @@ def list_batches(
     status: Optional[str] = Query(None, alias="statusFilter"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    authorization: Optional[str] = Header(None),
 ) -> List[Dict[str, Any]]:
-    """List processed capture batches, newest first."""
+    """List processed capture batches visible to the authenticated user, newest first."""
+    current_user = _get_authenticated_user(authorization)
     with SessionLocal() as session:
         stmt = select(Log_Batch).order_by(Log_Batch.batch_id.desc())
+        if not is_admin_user(current_user):
+            stmt = stmt.where(Log_Batch.user_id == current_user.user_id)
         if status and status.upper() != "ALL":
             stmt = stmt.where(Log_Batch.processing_status == status.upper())
         stmt = stmt.offset(offset).limit(limit)
@@ -311,58 +399,27 @@ def get_batch_performance(batch_id: str) -> Dict[str, Any]:
 
 
 @router.get("/batches/{batch_id}")
-def get_batch(batch_id: str) -> Dict[str, Any]:
-    """Retrieve details for a single batch by UUID or ID."""
+def get_batch(
+    batch_id: str,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Retrieve details for a single batch by UUID or ID (owner or admin only)."""
+    current_user = _get_authenticated_user(authorization)
     with SessionLocal() as session:
-        batch = None
-        # Try as UUID
-        try:
-            b_uuid = uuid.UUID(batch_id)
-            batch = session.scalars(
-                select(Log_Batch).where(Log_Batch.batch_uuid == b_uuid)
-            ).first()
-        except (ValueError, TypeError):
-            pass
-
-        # Try as integer ID
-        if not batch and batch_id.isdigit():
-            batch = session.get(Log_Batch, int(batch_id))
-
-        if not batch:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Batch '{batch_id}' not found.",
-            )
-
+        batch = _resolve_accessible_batch(session, batch_id, current_user)
         return _format_batch(batch)
 
 
 @router.get("/batches/{batch_id}/errors")
-def get_batch_errors(batch_id: str) -> List[Dict[str, Any]]:
-    """Retrieve parsing/processing errors for a given batch."""
+def get_batch_errors(
+    batch_id: str,
+    authorization: Optional[str] = Header(None),
+) -> List[Dict[str, Any]]:
+    """Retrieve parsing/processing errors for a given batch (owner or admin only)."""
+    current_user = _get_authenticated_user(authorization)
     with SessionLocal() as session:
-        # Resolve batch
-        b_uuid = None
-        int_id = None
-        try:
-            b_uuid = uuid.UUID(batch_id)
-        except (ValueError, TypeError):
-            if batch_id.isdigit():
-                int_id = int(batch_id)
-
-        stmt = select(Processing_Error)
-        if b_uuid:
-            batch = session.scalars(
-                select(Log_Batch).where(Log_Batch.batch_uuid == b_uuid)
-            ).first()
-            if batch:
-                int_id = batch.batch_id
-
-        if int_id:
-            stmt = stmt.where(Processing_Error.batch_id == int_id)
-        else:
-            return []
-
+        batch = _resolve_accessible_batch(session, batch_id, current_user)
+        stmt = select(Processing_Error).where(Processing_Error.batch_id == batch.batch_id)
         errors = list(session.scalars(stmt).all())
         return [
             {
@@ -387,8 +444,11 @@ def get_traffic_logs(
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     limit: int = Query(25, ge=1, le=1000),
+    authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
-    """Retrieve paginated, filtered traffic logs."""
+    """Retrieve paginated, filtered traffic logs scoped to the authenticated user."""
+    current_user = _get_authenticated_user(authorization)
+    user_is_admin = is_admin_user(current_user)
     offset = (page - 1) * limit
     with SessionLocal() as session:
         query = select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name).outerjoin(
@@ -398,20 +458,18 @@ def get_traffic_logs(
         has_batch_filter = bool(batch_id and batch_id.strip() and batch_id.strip().upper() != "ALL")
         if has_batch_filter:
             clean_batch = batch_id.strip()
-            try:
-                b_uuid = uuid.UUID(clean_batch)
-                batch = session.scalars(
-                    select(Log_Batch).where(Log_Batch.batch_uuid == b_uuid)
-                ).first()
-                if batch:
-                    query = query.where(Traffic_Log.batch_id == batch.batch_id)
-                else:
-                    query = query.where(Traffic_Log.batch_id == -1)
-            except (ValueError, TypeError):
-                if clean_batch.isdigit():
-                    query = query.where(Traffic_Log.batch_id == int(clean_batch))
-                else:
-                    query = query.where(Traffic_Log.batch_id == -1)
+            target_batch = _lookup_batch_by_identifier(session, clean_batch)
+            if target_batch:
+                if not user_is_admin and target_batch.user_id != current_user.user_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Forbidden: You do not have permission to access logs for this batch.",
+                    )
+                query = query.where(Traffic_Log.batch_id == target_batch.batch_id)
+            else:
+                query = query.where(Traffic_Log.batch_id == -1)
+        elif not user_is_admin:
+            query = query.where(Log_Batch.user_id == current_user.user_id)
 
         if protocol and protocol.strip().upper() != "ALL":
             query = query.where(func.upper(Traffic_Log.protocol) == protocol.strip().upper())
@@ -450,14 +508,18 @@ def get_traffic_logs(
 
 
 @router.get("/logs/{log_id}")
-def get_log_by_id(log_id: str) -> Dict[str, Any]:
-    """Retrieve single traffic log by UUID or ID."""
+def get_log_by_id(
+    log_id: str,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Retrieve single traffic log by UUID or ID (owner or admin only)."""
+    current_user = _get_authenticated_user(authorization)
     with SessionLocal() as session:
         row = None
         try:
             l_uuid = uuid.UUID(log_id)
             row = session.execute(
-                select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name)
+                select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name, Log_Batch.user_id)
                 .outerjoin(Log_Batch, Traffic_Log.batch_id == Log_Batch.batch_id)
                 .where(Traffic_Log.log_uuid == l_uuid)
             ).first()
@@ -466,7 +528,7 @@ def get_log_by_id(log_id: str) -> Dict[str, Any]:
 
         if not row and log_id.isdigit():
             row = session.execute(
-                select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name)
+                select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name, Log_Batch.user_id)
                 .outerjoin(Log_Batch, Traffic_Log.batch_id == Log_Batch.batch_id)
                 .where(Traffic_Log.log_id == int(log_id))
             ).first()
@@ -475,6 +537,12 @@ def get_log_by_id(log_id: str) -> Dict[str, Any]:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Traffic log '{log_id}' not found.",
+            )
+
+        if not is_admin_user(current_user) and row[3] != current_user.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: You do not have permission to access this traffic log.",
             )
 
         return _format_log(row[0], batch_uuid=row[1], batch_file_name=row[2])
@@ -487,11 +555,10 @@ def get_traffic_stats_summary() -> Dict[str, Any]:
         total_packets = session.scalar(select(func.count(Traffic_Log.log_id))) or 0
 
         # Protocol breakdown
-        protocol_counts_query = (
+        protocol_counts_query = session.execute(
             select(Traffic_Log.protocol, func.count(Traffic_Log.log_id))
             .group_by(Traffic_Log.protocol)
-            .all()
-        )
+        ).all()
         protocol_breakdown = {proto or "UNKNOWN": count for proto, count in protocol_counts_query}
 
         # Fallback realistic protocol breakdown if empty database

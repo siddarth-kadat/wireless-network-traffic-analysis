@@ -20,6 +20,7 @@ from ...common.constants import (
     DOT11_DATA_SUBTYPES,
     DOT11_MGMT_SUBTYPES,
     DOT11_TYPE_NAMES,
+    PCAPNG_MAGIC_SECTION_HEADER,
     ProtocolType,
 )
 from ...common.logger import get_logger
@@ -93,6 +94,12 @@ class PcapParser:
         """
         path_str = str(Path(file_path).resolve())
         is_pcapng = path_str.lower().endswith(".pcapng")
+        if not is_pcapng:
+            try:
+                with open(path_str, "rb") as magic_f:
+                    is_pcapng = magic_f.read(4) == PCAPNG_MAGIC_SECTION_HEADER
+            except OSError:
+                pass
 
         reader_cls = PcapNgReader if is_pcapng else PcapReader
         packet_idx = 0

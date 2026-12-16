@@ -216,7 +216,7 @@ export default function ProcessingBatches() {
                     <div key={idx} className="py-2 space-y-0.5">
                       <div className="flex items-center justify-between">
                         <span className="font-bold text-error">{err.error_type}</span>
-                        <span className="text-muted text-[11px]">{err.timestamp}</span>
+                        <span className="text-muted text-[11px]">{err.error_timestamp || err.timestamp || '—'}</span>
                       </div>
                       <p className="text-muted">{err.error_message}</p>
                     </div>

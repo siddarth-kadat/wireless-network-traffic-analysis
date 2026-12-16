@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import List
@@ -171,7 +172,26 @@ def test_worker_thread_execution_uses_multiple_threads() -> None:
     pipeline = E1ProcessingPipeline(max_workers=4)
     packets = _make_sample_packets(2000)
 
-    res = pipeline.process_packets_concurrent(packets, batch_id="batch-threads-01")
+    from src.engines.e1_log_processing.log_processor import LogProcessor
+
+    orig_process_packet = LogProcessor.process_packet
+    barrier = threading.Barrier(2, timeout=2.0)
+    gate_lock = threading.Lock()
+    gated_processors: set[int] = set()
+
+    def synchronized_process_packet(self, parsed_pkt):
+        should_wait = False
+        proc_id = id(self)
+        with gate_lock:
+            if proc_id not in gated_processors and len(gated_processors) < 2:
+                gated_processors.add(proc_id)
+                should_wait = True
+        if should_wait:
+            barrier.wait()
+        return orig_process_packet(self, parsed_pkt)
+
+    with patch.object(LogProcessor, "process_packet", synchronized_process_packet):
+        res = pipeline.process_packets_concurrent(packets, batch_id="batch-threads-01")
 
     assert res.worker_threads_used > 1
     assert res.worker_threads_used <= 4
