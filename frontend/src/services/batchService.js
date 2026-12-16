@@ -14,8 +14,11 @@ export const batchService = {
   /**
    * Retrieve all log batches with optional status filter
    */
-  async getBatches(statusFilter = 'ALL') {
-    const live = await apiRequest('/api/batches');
+  async getBatches(statusFilter = 'ALL', requireLive = false) {
+    const live = await apiRequest('/api/batches', { requireLive });
+    if (requireLive && !Array.isArray(live)) {
+      throw new Error('Unable to fetch batches from backend.');
+    }
     const source = live && Array.isArray(live) ? live : localBatches;
     
     if (statusFilter && statusFilter !== 'ALL') {
@@ -34,7 +37,7 @@ export const batchService = {
   },
 
   /**
-   * Upload a PCAP/PCAPNG capture file
+   * Upload a PCAP/PCAPNG capture file to the backend for E1-E4 processing and PostgreSQL persistence.
    */
   async uploadBatch(file, userId, onProgress) {
     // Basic validation
@@ -45,50 +48,41 @@ export const batchService = {
       throw new Error(`Invalid file format. Supported formats: ${validExts.join(', ')}`);
     }
 
-    // Try live upload endpoint first
     const formData = new FormData();
     formData.append('file', file);
-    formData.append('user_id', userId || 'usr-admin-01');
-
-    try {
-      const live = await apiRequest('/api/batches/upload', {
-        method: 'POST',
-        body: formData,
-      });
-      if (live && live.batch_id) {
-        localBatches.unshift(live);
-        return live;
-      }
-    } catch (err) {
-      console.warn('[batchService] Backend upload failed or unmapped, simulating batch execution.', err);
+    if (userId !== undefined && userId !== null && String(userId).trim() !== '') {
+      formData.append('user_id', String(userId));
     }
 
-    // Simulate progress if callback provided
-    if (onProgress) {
-      for (let p = 15; p <= 90; p += 25) {
-        onProgress(p);
-        await new Promise((r) => setTimeout(r, 60));
-      }
-      onProgress(100);
+    if (onProgress) onProgress(25);
+
+    const live = await apiRequest('/api/batches/upload', {
+      method: 'POST',
+      body: formData,
+      requireLive: true,
+    });
+
+    if (onProgress) onProgress(100);
+
+    if (!live || !live.batch_id) {
+      throw new Error('Backend did not return a valid batch persistence response.');
     }
 
-    // High fidelity simulated batch matching Log_Batch entity
-    const fileExt = file.name.toLowerCase().endsWith('.pcapng') ? 'pcapng' : 'pcap';
-    const estimatedPackets = Math.max(120, Math.floor(file.size / 128));
-    const newBatch = {
-      batch_id: `batch-${Math.random().toString(16).substring(2, 6)}-${Date.now().toString(16).substring(8)}`,
-      user_id: userId || 'usr-admin-01',
-      file_name: file.name,
-      file_format: fileExt,
-      submitted_at: new Date().toISOString(),
-      processing_status: 'SUCCESS',
-      total_records: estimatedPackets,
-      processed_records: estimatedPackets,
-      failed_records: 0,
-    };
+    const logsStored = live.logs_stored ?? live.persisted_records ?? live.summary?.logs_stored ?? 0;
+    const processedRecords = live.processed_records ?? 0;
+    if (live.processing_status === 'FAILED' || live.persistence_verified === false) {
+      throw new Error(
+        `Database persistence failed for batch ${live.batch_id} (status: ${live.processing_status}, persisted: ${logsStored}).`
+      );
+    }
+    if (processedRecords > 0 && logsStored <= 0) {
+      throw new Error(
+        `E1 processed ${processedRecords} records, but 0 records were persisted to PostgreSQL.`
+      );
+    }
 
-    localBatches.unshift(newBatch);
-    return newBatch;
+    localBatches.unshift(live);
+    return live;
   },
 
   /**

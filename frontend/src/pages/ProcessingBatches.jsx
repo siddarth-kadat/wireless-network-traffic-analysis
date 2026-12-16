@@ -98,11 +98,13 @@ export default function ProcessingBatches() {
       ),
     },
     {
-      key: 'created_at',
+      key: 'submitted_at',
       label: 'INGESTION TIME',
       render: (row) => (
         <span className="text-muted text-xs">
-          {new Date(row.created_at).toLocaleString()}
+          {row.submitted_at || row.created_at
+            ? new Date(row.submitted_at || row.created_at).toLocaleString()
+            : '—'}
         </span>
       ),
     },

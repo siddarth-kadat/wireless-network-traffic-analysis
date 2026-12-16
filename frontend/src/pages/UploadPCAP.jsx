@@ -76,6 +76,8 @@ export default function UploadPCAP() {
 
     setIsProcessing(true);
     setErrorMessage('');
+    setResultBatch(null);
+    setUploadProgress(0);
 
     try {
       const batch = await batchService.uploadBatch(
@@ -83,9 +85,14 @@ export default function UploadPCAP() {
         user?.user_id,
         (progress) => setUploadProgress(progress)
       );
+      const logsStored = batch?.logs_stored ?? batch?.persisted_records ?? batch?.summary?.logs_stored ?? 0;
+      if (!batch || batch.persistence_verified === false || batch.processing_status === 'FAILED' || (batch.processed_records > 0 && logsStored <= 0)) {
+        throw new Error('PCAP processing did not confirm database persistence.');
+      }
       setResultBatch(batch);
     } catch (err) {
-      setErrorMessage(err.message || 'PCAP processing encountered an error.');
+      setResultBatch(null);
+      setErrorMessage(err.message || 'PCAP processing or database persistence encountered an error.');
     } finally {
       setIsProcessing(false);
     }
@@ -198,7 +205,7 @@ export default function UploadPCAP() {
         )}
 
         {/* Success Output Card */}
-        {resultBatch && (
+        {resultBatch && resultBatch.persistence_verified !== false && resultBatch.processing_status !== 'FAILED' && (
           <div className="p-6 rounded-md bg-primary/5 border border-primary/20 space-y-4 animate-fadeIn">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-primary font-bold text-base">
@@ -211,7 +218,9 @@ export default function UploadPCAP() {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
               <div className="p-3 rounded-md bg-white border border-border">
                 <span className="text-muted block text-[11px]">BATCH ID</span>
-                <span className="text-secondary font-bold font-mono truncate block mt-0.5">{resultBatch.batch_id}</span>
+                <span className="text-secondary font-bold font-mono truncate block mt-0.5" title={resultBatch.batch_id}>
+                  {resultBatch.batch_id}
+                </span>
               </div>
               <div className="p-3 rounded-md bg-white border border-border">
                 <span className="text-muted block text-[11px]">CAPTURE FORMAT</span>
@@ -224,6 +233,30 @@ export default function UploadPCAP() {
               <div className="p-3 rounded-md bg-white border border-border">
                 <span className="text-muted block text-[11px]">PROCESSED RECORDS</span>
                 <span className="text-secondary font-extrabold mt-0.5 block">{resultBatch.processed_records}</span>
+              </div>
+              <div className="p-3 rounded-md bg-white border border-border">
+                <span className="text-muted block text-[11px]">PERSISTED TRAFFIC RECORDS</span>
+                <span className="text-primary font-extrabold mt-0.5 block">
+                  {resultBatch.logs_stored ?? resultBatch.persisted_records ?? resultBatch.summary?.logs_stored ?? 0}
+                </span>
+              </div>
+              <div className="p-3 rounded-md bg-white border border-border">
+                <span className="text-muted block text-[11px]">DETECTION RESULTS</span>
+                <span className="text-secondary font-extrabold mt-0.5 block">
+                  {resultBatch.detection_results_count ?? resultBatch.summary?.detection_results_stored ?? resultBatch.summary?.rules_evaluated ?? 0}
+                </span>
+              </div>
+              <div className="p-3 rounded-md bg-white border border-border">
+                <span className="text-muted block text-[11px]">ALERTS GENERATED</span>
+                <span className="text-secondary font-extrabold mt-0.5 block">
+                  {resultBatch.alerts_generated ?? resultBatch.summary?.alerts_generated ?? 0}
+                </span>
+              </div>
+              <div className="p-3 rounded-md bg-white border border-border">
+                <span className="text-muted block text-[11px]">PROCESSING ERRORS</span>
+                <span className="text-secondary font-extrabold mt-0.5 block">
+                  {resultBatch.errors_stored ?? resultBatch.processing_errors_count ?? resultBatch.summary?.errors_stored ?? resultBatch.failed_records ?? 0}
+                </span>
               </div>
             </div>
 

@@ -14,10 +14,20 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
+from sqlalchemy import func, select
+
 from backend.src.common.logger import get_logger
 from backend.src.database.connection import SessionLocal
 from backend.src.engines.e1_log_processing.performance_benchmark import (
     E1PerformanceBenchmark,
+)
+
+from backend.src.database.models import (
+    Alert,
+    Detection_Result,
+    Log_Batch,
+    Processing_Error,
+    Traffic_Log,
 )
 from backend.src.engines.e1_log_processing.processing_pipeline import (
     E1DetectionOutput,
@@ -75,9 +85,10 @@ def resolve_user_id(user_identifier: Optional[Union[int, str]] = None) -> int:
             if all_users:
                 return all_users[0].user_id
     except Exception as exc:
-        logger.warning("Could not resolve user_id via database: %s. Using default 1.", exc)
+        logger.warning("Could not resolve user_id via database: %s", exc)
+        raise ValueError(f"Could not resolve user_id '{user_identifier}' in database: {exc}") from exc
 
-    return 1
+    raise ValueError(f"No valid user found in database for identifier '{user_identifier}'.")
 
 
 class EngineCoordinator:
@@ -153,6 +164,23 @@ class EngineCoordinator:
             raise FileNotFoundError(f"Capture file not found: {file_path_obj}")
 
         resolved_user_id = resolve_user_id(user_id)
+        with SessionLocal() as session:
+            user_repo = UserRepository(session)
+            db_user = user_repo.get_by_id(resolved_user_id)
+            if db_user is None:
+                if isinstance(user_id, str) and user_id.strip():
+                    db_user = user_repo.get_by_username(user_id.strip())
+                if db_user is None:
+                    db_user = user_repo.get_by_username("admin")
+                if db_user is None:
+                    existing_users = user_repo.list_all(limit=1)
+                    db_user = existing_users[0] if existing_users else None
+                if db_user is None:
+                    raise ValueError(
+                        f"Cannot persist batch: no valid user exists in database (requested user_id={user_id!r})."
+                    )
+                resolved_user_id = db_user.user_id
+
         assigned_batch_uuid = batch_id or str(uuid.uuid4())
 
         logger.info(
@@ -279,12 +307,15 @@ class EngineCoordinator:
 
             total_evaluated = detection_batch_result.metrics.rules_evaluated_count
             total_matched = detection_batch_result.metrics.matched_results_count
-            alerts_triggered = len(detection_batch_result.matched_outcomes)
+            detection_results_stored = detection_batch_result.metrics.results_stored_e3
+            e3_detection_failures = detection_batch_result.metrics.e3_storage_failures
+            alerts_triggered = detection_batch_result.metrics.alerts_forwarded_e4
 
             logger.info(
-                "[PIPELINE-E2 & E4] Evaluated %d records: rules_evaluated=%d, matched_outcomes=%d, alerts_dispatched=%d",
+                "[PIPELINE-E2 & E4] Evaluated %d records: rules_evaluated=%d, results_stored=%d, matched_outcomes=%d, alerts_dispatched=%d",
                 len(e1_detection_out.records),
                 total_evaluated,
+                detection_results_stored,
                 total_matched,
                 alerts_triggered,
             )
@@ -295,22 +326,74 @@ class EngineCoordinator:
                 payload={
                     "total_evaluated": total_evaluated,
                     "total_matched": total_matched,
-                    "matched_results_count": alerts_triggered,
+                    "matched_results_count": len(detection_batch_result.matched_outcomes),
+                    "detection_results_stored": detection_results_stored,
                 },
                 message=f"E2 evaluation complete. {total_matched} matches found.",
             )
 
             # ------------------------------------------------------------------
-            # Phase 5: Workflow Summary Compilation
+            # Phase 5: Verify DB Persistence & Compile Workflow Summary
             # ------------------------------------------------------------------
+            with SessionLocal() as verify_session:
+                persisted_batch = verify_session.get(Log_Batch, internal_batch_id)
+                verified_logs_count = int(
+                    verify_session.scalar(
+                        select(func.count(Traffic_Log.log_id)).where(
+                            Traffic_Log.batch_id == internal_batch_id
+                        )
+                    )
+                    or 0
+                )
+                verified_results_count = int(
+                    verify_session.scalar(
+                        select(func.count(Detection_Result.result_id))
+                        .join(Traffic_Log, Detection_Result.log_id == Traffic_Log.log_id)
+                        .where(Traffic_Log.batch_id == internal_batch_id)
+                    )
+                    or 0
+                )
+                verified_alerts_count = int(
+                    verify_session.scalar(
+                        select(func.count(Alert.alert_id))
+                        .join(Detection_Result, Alert.result_id == Detection_Result.result_id)
+                        .join(Traffic_Log, Detection_Result.log_id == Traffic_Log.log_id)
+                        .where(Traffic_Log.batch_id == internal_batch_id)
+                    )
+                    or 0
+                )
+                verified_errors_count = int(
+                    verify_session.scalar(
+                        select(func.count(Processing_Error.error_id)).where(
+                            Processing_Error.batch_id == internal_batch_id
+                        )
+                    )
+                    or 0
+                )
+
+            if persisted_batch is None:
+                raise RuntimeError(
+                    f"Database persistence verification failed: Log_Batch {internal_batch_id} not found after commit."
+                )
+
+            if proc_pkts > 0 and verified_logs_count == 0:
+                raise RuntimeError(
+                    f"Database persistence failed: E1 processed {proc_pkts} records, "
+                    f"but 0 traffic_logs were committed for batch {assigned_batch_uuid}."
+                )
+
             elapsed = time.time() - start_time
 
             # Guard: Do not report successful processing if zero packets were parsed or zero records were stored
             raw_status = str(e1_storage_out.batch_metadata.get("processing_status", "SUCCESS"))
-            if total_pkts == 0 or logs_stored == 0:
+            if total_pkts == 0 or verified_logs_count == 0:
                 final_status = "FAILED" if total_pkts == 0 else "PARTIAL_SUCCESS"
             else:
                 final_status = raw_status
+
+            persistence_verified = persisted_batch is not None and (
+                proc_pkts == 0 or verified_logs_count > 0
+            )
 
             summary_dict = {
                 "batch_id": internal_batch_id,
@@ -322,11 +405,14 @@ class EngineCoordinator:
                 "total_records": total_pkts,
                 "processed_records": proc_pkts,
                 "failed_records": failed_pkts,
-                "logs_stored": logs_stored,
-                "errors_stored": storage_res["errors_stored"],
+                "logs_stored": verified_logs_count,
+                "errors_stored": verified_errors_count,
                 "rules_evaluated": total_evaluated,
+                "detection_results_stored": verified_results_count,
+                "e3_storage_failures": e3_detection_failures,
                 "suspicious_matches": total_matched,
-                "alerts_generated": alerts_triggered,
+                "alerts_generated": verified_alerts_count,
+                "persistence_verified": persistence_verified,
                 "duration_seconds": round(elapsed, 3),
                 "performance_comparison": performance_comparison,
             }

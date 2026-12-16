@@ -5,17 +5,45 @@ function normalizeLogItem(item) {
   const details = item.log_details || {};
   const wireless = details.wireless || {};
 
+  const rawPacketLength =
+    item.packet_length !== undefined && item.packet_length !== null
+      ? item.packet_length
+      : details.packet_length !== undefined && details.packet_length !== null
+      ? details.packet_length
+      : details.captured_length ?? 0;
+
+  const srcIp =
+    item.source_address && String(item.source_address).trim()
+      ? String(item.source_address).trim()
+      : null;
+  const dstIp =
+    item.destination_address && String(item.destination_address).trim()
+      ? String(item.destination_address).trim()
+      : null;
+  const srcMac =
+    item.source_mac && String(item.source_mac).trim()
+      ? String(item.source_mac).trim()
+      : null;
+  const dstMac =
+    item.destination_mac && String(item.destination_mac).trim()
+      ? String(item.destination_mac).trim()
+      : null;
+
   return {
     ...item,
-    packet_length: item.packet_length ?? details.packet_length ?? details.captured_length ?? 0,
-    ssid: item.ssid || wireless.ssid || details.ssid || '',
-    bssid: item.bssid || wireless.bssid || details.bssid || '',
-    frame_type: item.frame_type || wireless.frame_type || details.frame_type || '',
-    frame_subtype: item.frame_subtype || wireless.frame_subtype || details.frame_subtype || '',
+    packet_length: rawPacketLength,
+    packet_index: item.packet_index ?? details.packet_index ?? null,
+    link_layer_type: item.link_layer_type || details.link_layer_type || null,
+    ssid: item.ssid ?? wireless.ssid ?? details.ssid ?? null,
+    bssid: item.bssid ?? wireless.bssid ?? details.bssid ?? null,
+    frame_type: item.frame_type ?? wireless.frame_type ?? details.frame_type ?? null,
+    frame_subtype: item.frame_subtype ?? wireless.frame_subtype ?? details.frame_subtype ?? null,
     channel: item.channel ?? wireless.channel ?? details.channel ?? null,
     signal_strength: item.signal_strength ?? wireless.signal_strength ?? details.signal_strength ?? null,
-    source_address: item.source_address || item.source_mac || '',
-    destination_address: item.destination_address || item.destination_mac || '',
+    source_address: srcIp,
+    destination_address: dstIp,
+    source_mac: srcMac,
+    destination_mac: dstMac,
   };
 }
 
@@ -26,15 +54,24 @@ export const logService = {
   /**
    * Fetches paginated, filtered traffic logs.
    */
-  async getLogs(params = {}) {
-    const query = new URLSearchParams(params).toString();
-    const liveData = await apiRequest(`/api/logs${query ? `?${query}` : ''}`);
+  async getLogs(params = {}, options = {}) {
+    const cleanParams = Object.fromEntries(
+      Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
+    );
+    const query = new URLSearchParams(cleanParams).toString();
+    const liveData = await apiRequest(`/api/logs${query ? `?${query}` : ''}`, {
+      requireLive: Boolean(options.requireLive),
+    });
 
     if (liveData && Array.isArray(liveData.items)) {
       return {
         ...liveData,
         items: liveData.items.map(normalizeLogItem),
       };
+    }
+
+    if (options.requireLive) {
+      throw new Error('Backend traffic logs service returned an empty response.');
     }
 
     // High-fidelity fallback dataset

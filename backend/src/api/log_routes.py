@@ -13,16 +13,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile, status
 from sqlalchemy import func, select
 
 from backend.src.common.logger import get_logger
-from backend.src.coordination.engine_coordinator import default_engine_coordinator, resolve_user_id
+from backend.src.coordination.engine_coordinator import default_engine_coordinator
 from backend.src.database.connection import SessionLocal
 from backend.src.database.models import Log_Batch, Processing_Error, Traffic_Log
-from backend.src.engines.e3_log_alert_storage.batch_repository import BatchRepository
-from backend.src.engines.e3_log_alert_storage.error_repository import ErrorRepository
-from backend.src.engines.e3_log_alert_storage.log_repository import LogRepository
+from backend.src.security.authentication import decode_access_token
 from backend.src.security.input_sanitization import sanitize_filename
 
 logger = get_logger(__name__)
@@ -30,7 +28,8 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api", tags=["Batches & Traffic Logs"])
 
 ALLOWED_EXTENSIONS = {".pcap", ".pcapng", ".cap"}
-UPLOAD_DIR = Path("data/uploads")
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+UPLOAD_DIR = PROJECT_ROOT / "data" / "uploads"
 
 # Bounded in-memory cache of E1 sequential vs multithreaded benchmark results
 # (avoids changing the relational database schema).
@@ -81,7 +80,11 @@ def _format_batch(b: Log_Batch) -> Dict[str, Any]:
     }
 
 
-def _format_log(l: Traffic_Log) -> Dict[str, Any]:
+def _format_log(
+    l: Traffic_Log,
+    batch_uuid: Optional[uuid.UUID] = None,
+    batch_file_name: Optional[str] = None,
+) -> Dict[str, Any]:
     parsed_details = l.log_details
     if isinstance(parsed_details, str):
         try:
@@ -92,30 +95,45 @@ def _format_log(l: Traffic_Log) -> Dict[str, Any]:
     details_dict = parsed_details if isinstance(parsed_details, dict) else {}
     wireless = details_dict.get("wireless", {}) if isinstance(details_dict.get("wireless"), dict) else {}
 
-    # Extract wireless and packet attributes safely from log_details
-    packet_length = details_dict.get("packet_length") or details_dict.get("captured_length") or 0
-    ssid = wireless.get("ssid") or details_dict.get("ssid") or ""
-    bssid = wireless.get("bssid") or details_dict.get("bssid") or ""
-    frame_type = wireless.get("frame_type") or details_dict.get("frame_type") or ""
-    frame_subtype = wireless.get("frame_subtype") or details_dict.get("frame_subtype") or ""
+    # Extract wireless and packet attributes safely from log_details without inventing values
+    raw_pkt_len = details_dict.get("packet_length")
+    if raw_pkt_len is None:
+        raw_pkt_len = details_dict.get("captured_length")
+    packet_length = raw_pkt_len if raw_pkt_len is not None else 0
+
+    ssid = wireless.get("ssid") if wireless.get("ssid") is not None else details_dict.get("ssid")
+    bssid = wireless.get("bssid") if wireless.get("bssid") is not None else details_dict.get("bssid")
+    frame_type = wireless.get("frame_type") if wireless.get("frame_type") is not None else details_dict.get("frame_type")
+    frame_subtype = wireless.get("frame_subtype") if wireless.get("frame_subtype") is not None else details_dict.get("frame_subtype")
     channel = wireless.get("channel") if wireless.get("channel") is not None else details_dict.get("channel")
     signal_strength = wireless.get("signal_strength") if wireless.get("signal_strength") is not None else details_dict.get("signal_strength")
 
-    # If IP is absent (e.g. pure 802.11 Layer 2 frames), fallback to source/destination MAC
-    src_addr = l.source_address if (l.source_address and l.source_address.strip()) else (l.source_mac or "")
-    dst_addr = l.destination_address if (l.destination_address and l.destination_address.strip()) else (l.destination_mac or "")
+    # Keep IP addresses strictly independent from MAC addresses (never place MAC into IP field)
+    src_addr = l.source_address.strip() if (l.source_address and l.source_address.strip()) else None
+    dst_addr = l.destination_address.strip() if (l.destination_address and l.destination_address.strip()) else None
+    src_mac = l.source_mac.strip() if (l.source_mac and l.source_mac.strip()) else None
+    dst_mac = l.destination_mac.strip() if (l.destination_mac and l.destination_mac.strip()) else None
 
     return {
         "log_id": str(l.log_uuid),
         "internal_id": l.log_id,
-        "batch_id": l.batch_id,
+        "batch_id": str(batch_uuid) if batch_uuid else str(l.batch_id),
+        "internal_batch_id": l.batch_id,
+        "batch_file_name": batch_file_name,
         "timestamp": l.timestamp.isoformat() if l.timestamp else "",
         "source_address": src_addr,
         "destination_address": dst_addr,
-        "source_mac": l.source_mac or "",
-        "destination_mac": l.destination_mac or "",
+        "source_mac": src_mac,
+        "destination_mac": dst_mac,
         "protocol": l.protocol or "UNKNOWN",
         "packet_length": packet_length,
+        "captured_length": details_dict.get("captured_length"),
+        "packet_index": details_dict.get("packet_index"),
+        "link_layer_type": details_dict.get("link_layer_type"),
+        "network_protocol": details_dict.get("network_protocol"),
+        "transport_protocol": details_dict.get("transport_protocol"),
+        "source_port": details_dict.get("source_port"),
+        "destination_port": details_dict.get("destination_port"),
         "ssid": ssid,
         "bssid": bssid,
         "frame_type": frame_type,
@@ -134,6 +152,7 @@ def _format_log(l: Traffic_Log) -> Dict[str, Any]:
 async def upload_pcap_batch(
     file: UploadFile = File(...),
     user_id: Optional[str] = Form(None),
+    authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     """Uploads and processes a PCAP/PCAPNG capture file through all 4 engines."""
     clean_filename = sanitize_filename(file.filename or "capture.pcap")
@@ -145,8 +164,18 @@ async def upload_pcap_batch(
             detail=f"Unsupported file format '{ext}'. Allowed: {', '.join(ALLOWED_EXTENSIONS)}",
         )
 
+    # Prefer authenticated JWT user context if provided and valid
+    effective_user_id: Optional[Any] = user_id
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        payload = decode_access_token(token)
+        if payload:
+            effective_user_id = payload.get("user_id") or payload.get("sub") or effective_user_id
+
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    temp_target = UPLOAD_DIR / f"{uuid.uuid4().hex[:8]}_{clean_filename}"
+    temp_dir = UPLOAD_DIR / uuid.uuid4().hex[:8]
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_target = temp_dir / clean_filename
 
     try:
         with open(temp_target, "wb") as buffer:
@@ -155,22 +184,34 @@ async def upload_pcap_batch(
         file_size = temp_target.stat().st_size
         logger.info(
             "PCAP Upload received: file='%s' (temp='%s', size=%d bytes), user_id=%s",
-            clean_filename, temp_target.name, file_size, user_id
+            clean_filename, temp_target.name, file_size, effective_user_id
         )
 
         # Execute coordinated end-to-end pipeline (E1 -> E3 -> E2 -> E4 -> E3)
         summary = default_engine_coordinator.process_pcap_file(
             file_path=temp_target,
-            user_id=user_id,
+            user_id=effective_user_id,
         )
 
+        if summary.get("processing_status") == "FAILED" or not summary.get("persistence_verified", False):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"PCAP processing/persistence failed for '{clean_filename}': "
+                    f"status={summary.get('processing_status')}, "
+                    f"total_records={summary.get('total_records', 0)}, "
+                    f"logs_stored={summary.get('logs_stored', 0)}."
+                ),
+            )
+
         logger.info(
-            "PCAP Batch processed successfully: batch_uuid=%s, total=%d, processed=%d, failed=%d, stored=%d, alerts=%d",
+            "PCAP Batch processed and persisted successfully: batch_uuid=%s, total=%d, processed=%d, failed=%d, stored=%d, results=%d, alerts=%d",
             summary.get("batch_uuid"),
             summary.get("total_records", 0),
             summary.get("processed_records", 0),
             summary.get("failed_records", 0),
             summary.get("logs_stored", 0),
+            summary.get("detection_results_stored", 0),
             summary.get("alerts_generated", 0),
         )
 
@@ -192,10 +233,20 @@ async def upload_pcap_batch(
             "total_records": summary["total_records"],
             "processed_records": summary["processed_records"],
             "failed_records": summary["failed_records"],
+            "logs_stored": summary["logs_stored"],
+            "persisted_records": summary["logs_stored"],
+            "detection_results_count": summary["detection_results_stored"],
+            "suspicious_matches": summary["suspicious_matches"],
+            "alerts_generated": summary["alerts_generated"],
+            "errors_stored": summary["errors_stored"],
+            "processing_errors_count": summary["errors_stored"],
+            "persistence_verified": summary["persistence_verified"],
             "summary": summary,
             "performance_comparison": performance_comparison,
         }
 
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Failed to process uploaded PCAP %s: %s", clean_filename, exc, exc_info=True)
         raise HTTPException(
@@ -203,10 +254,15 @@ async def upload_pcap_batch(
             detail=f"Pipeline processing failed: {exc}",
         )
     finally:
-        # Clean up temporary upload file if desired
+        # Clean up temporary upload file and directory
         if temp_target.exists():
             try:
                 temp_target.unlink()
+            except OSError:
+                pass
+        if temp_dir.exists():
+            try:
+                temp_dir.rmdir()
             except OSError:
                 pass
 
@@ -330,55 +386,66 @@ def get_traffic_logs(
     protocol: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
-    limit: int = Query(25, ge=1, le=200),
+    limit: int = Query(25, ge=1, le=1000),
 ) -> Dict[str, Any]:
     """Retrieve paginated, filtered traffic logs."""
     offset = (page - 1) * limit
     with SessionLocal() as session:
-        query = select(Traffic_Log)
+        query = select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name).outerjoin(
+            Log_Batch, Traffic_Log.batch_id == Log_Batch.batch_id
+        )
 
-        if batch_id:
+        has_batch_filter = bool(batch_id and batch_id.strip() and batch_id.strip().upper() != "ALL")
+        if has_batch_filter:
+            clean_batch = batch_id.strip()
             try:
-                b_uuid = uuid.UUID(batch_id)
+                b_uuid = uuid.UUID(clean_batch)
                 batch = session.scalars(
                     select(Log_Batch).where(Log_Batch.batch_uuid == b_uuid)
                 ).first()
                 if batch:
                     query = query.where(Traffic_Log.batch_id == batch.batch_id)
+                else:
+                    query = query.where(Traffic_Log.batch_id == -1)
             except (ValueError, TypeError):
-                if batch_id.isdigit():
-                    query = query.where(Traffic_Log.batch_id == int(batch_id))
+                if clean_batch.isdigit():
+                    query = query.where(Traffic_Log.batch_id == int(clean_batch))
+                else:
+                    query = query.where(Traffic_Log.batch_id == -1)
 
-        if protocol:
-            query = query.where(Traffic_Log.protocol.ilike(f"%{protocol}%"))
+        if protocol and protocol.strip().upper() != "ALL":
+            query = query.where(func.upper(Traffic_Log.protocol) == protocol.strip().upper())
 
-        if search:
-            s = f"%{search}%"
+        if search and search.strip():
+            s = f"%{search.strip()}%"
             query = query.where(
                 (Traffic_Log.source_address.ilike(s))
                 | (Traffic_Log.destination_address.ilike(s))
                 | (Traffic_Log.source_mac.ilike(s))
                 | (Traffic_Log.destination_mac.ilike(s))
+                | (Traffic_Log.protocol.ilike(s))
+                | (Traffic_Log.log_details.ilike(s))
             )
 
         # Count total
         count_stmt = select(func.count()).select_from(query.subquery())
         total = session.scalar(count_stmt) or 0
 
-        # Paginate
-        stmt = query.order_by(Traffic_Log.log_id.desc()).offset(offset).limit(limit)
-        logs = list(session.scalars(stmt).all())
+        # Chronological packet order when inspecting a single batch; newest-first across all batches
+        order_col = Traffic_Log.log_id.asc() if has_batch_filter else Traffic_Log.log_id.desc()
+        stmt = query.order_by(order_col).offset(offset).limit(limit)
+        rows = session.execute(stmt).all()
 
         logger.info(
             "API /api/logs: queried batch_id=%s, protocol=%s, search=%s, page=%d, limit=%d -> returning %d of %d records",
-            batch_id, protocol, search, page, limit, len(logs), total
+            batch_id, protocol, search, page, limit, len(rows), total
         )
 
         return {
             "total": total,
             "page": page,
             "limit": limit,
-            "items": [_format_log(l) for l in logs],
+            "items": [_format_log(r[0], batch_uuid=r[1], batch_file_name=r[2]) for r in rows],
         }
 
 
@@ -386,25 +453,31 @@ def get_traffic_logs(
 def get_log_by_id(log_id: str) -> Dict[str, Any]:
     """Retrieve single traffic log by UUID or ID."""
     with SessionLocal() as session:
-        log = None
+        row = None
         try:
             l_uuid = uuid.UUID(log_id)
-            log = session.scalars(
-                select(Traffic_Log).where(Traffic_Log.log_uuid == l_uuid)
+            row = session.execute(
+                select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name)
+                .outerjoin(Log_Batch, Traffic_Log.batch_id == Log_Batch.batch_id)
+                .where(Traffic_Log.log_uuid == l_uuid)
             ).first()
         except (ValueError, TypeError):
             pass
 
-        if not log and log_id.isdigit():
-            log = session.get(Traffic_Log, int(log_id))
+        if not row and log_id.isdigit():
+            row = session.execute(
+                select(Traffic_Log, Log_Batch.batch_uuid, Log_Batch.file_name)
+                .outerjoin(Log_Batch, Traffic_Log.batch_id == Log_Batch.batch_id)
+                .where(Traffic_Log.log_id == int(log_id))
+            ).first()
 
-        if not log:
+        if not row:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Traffic log '{log_id}' not found.",
             )
 
-        return _format_log(log)
+        return _format_log(row[0], batch_uuid=row[1], batch_file_name=row[2])
 
 
 @router.get("/logs/stats/summary")

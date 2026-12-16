@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Dict
 from fastapi import APIRouter
 from sqlalchemy import func, select
 
-from backend.src.database.connection import SessionLocal
+from backend.src.database.connection import SessionLocal, engine, init_engine
 from backend.src.database.models import (
     Alert,
     Detection_Result,
@@ -36,10 +35,14 @@ def get_system_metrics() -> Dict[str, Any]:
             "processing_errors": session.scalar(select(func.count(Processing_Error.error_id))) or 0,
         }
 
+    active_engine = engine or init_engine()
+    dialect_name = active_engine.dialect.name if active_engine else "unknown"
+    db_label = "SQLite" if dialect_name == "sqlite" else "PostgreSQL" if "postgresql" in dialect_name else dialect_name
+
     return {
         "system": "W-NTASSOC Cyber SOC",
         "status": "OPERATIONAL",
-        "database_type": "SQLite" if "sqlite" in os.getenv("DATABASE_URL", "sqlite") else "PostgreSQL",
+        "database_type": db_label,
         "engines": {
             "e1_log_processing": "ONLINE",
             "e2_detection": "ONLINE",

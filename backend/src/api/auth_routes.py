@@ -1,10 +1,11 @@
 """FastAPI Route Handler: Authentication and Token Management."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from backend.src.database.connection import SessionLocal
+from backend.src.database.models import User
 from backend.src.engines.e3_log_alert_storage.user_repository import UserRepository
 from backend.src.security.authentication import create_access_token
 from backend.src.security.authorization import get_current_user
@@ -62,12 +63,17 @@ def login(request: LoginRequest) -> LoginResponse:
 
 @router.get("/me", response_model=UserResponse)
 def get_current_authenticated_user(
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Union[User, Dict[str, Any]] = Depends(get_current_user),
 ) -> UserResponse:
     """Returns currently authenticated user profile."""
-    username = current_user.get("username", "anonymous")
-    role = current_user.get("role", "analyst")
-    user_id = current_user.get("user_id", 1)
+    if isinstance(current_user, dict):
+        username = current_user.get("username", "anonymous")
+        role = current_user.get("role", "analyst")
+        user_id = current_user.get("user_id", 1)
+    else:
+        username = current_user.username
+        role = current_user.role
+        user_id = current_user.user_id
 
     return UserResponse(
         user_id=user_id,

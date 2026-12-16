@@ -6,7 +6,12 @@
  * if the backend endpoints are currently pending implementation.
  */
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+const defaultBaseUrl =
+  typeof window !== 'undefined' && ['5173', '4173'].includes(window.location?.port)
+    ? ''
+    : 'http://127.0.0.1:8000';
+
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || defaultBaseUrl;
 
 // Global state tracking whether backend is actively reachable
 let isBackendLive = false;
@@ -23,29 +28,30 @@ export function setBackendStatus(status) {
  * Standard HTTP Request Wrapper
  */
 export async function apiRequest(endpoint, options = {}) {
-  const token = sessionStorage.getItem('auth_token');
+  const { requireLive = false, ...fetchOptions } = options;
+  const token = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('auth_token') : null;
   const headers = {
     'Accept': 'application/json',
     ...(token && { Authorization: `Bearer ${token}` }),
-    ...options.headers,
+    ...fetchOptions.headers,
   };
 
   // Only set Content-Type to application/json if not uploading FormData
-  if (!(options.body instanceof FormData) && !headers['Content-Type']) {
+  if (!(fetchOptions.body instanceof FormData) && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
 
   const url = `${API_BASE_URL}${endpoint}`;
 
   try {
-    const response = await fetch(url, { ...options, headers });
+    const response = await fetch(url, { ...fetchOptions, headers });
     if (response.ok) {
       isBackendLive = true;
       return await response.json();
     }
     
     // If endpoint returned 404/501, it is pending implementation
-    if (response.status === 404 || response.status === 501) {
+    if (!requireLive && (response.status === 404 || response.status === 501)) {
       console.warn(`[Backend Integration Notice] Endpoint '${endpoint}' returned ${response.status} (pending backend implementation).`);
       return null;
     }
@@ -56,6 +62,9 @@ export async function apiRequest(endpoint, options = {}) {
     if (err.name === 'TypeError' && err.message.includes('fetch')) {
       // Backend server is offline or unreachable
       isBackendLive = false;
+      if (requireLive) {
+        throw new Error(`Backend server unreachable at '${url}'. Ensure FastAPI and PostgreSQL are running.`);
+      }
       console.warn(`[Backend Offline] Could not reach '${url}'. Using fallback mock SOC data.`);
       return null;
     }
