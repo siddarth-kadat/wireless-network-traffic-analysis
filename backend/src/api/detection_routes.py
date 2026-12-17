@@ -6,7 +6,7 @@ import json
 import uuid
 from typing import Any, Dict, List, Optional, Union
 
-from fastapi import APIRouter, Header, HTTPException, Query, status
+from fastapi import APIRouter, Body, Header, HTTPException, Query, status
 from sqlalchemy import String, case, cast, func, or_, select
 
 from backend.src.database.connection import SessionLocal
@@ -18,26 +18,134 @@ from backend.src.database.models import (
     Traffic_Log,
     User,
 )
+from backend.src.engines.e2_suspicious_pattern_detection.rule_loader import RuleLoader
 from backend.src.engines.e3_log_alert_storage.rule_repository import RuleRepository
 from backend.src.security.authorization import authenticate_bearer_header, is_admin_user
 
 router = APIRouter(prefix="/api/detection", tags=["Detection Rules & Results"])
 
 
-def _format_rule(r: Detection_Rule) -> Dict[str, Any]:
-    return {
-        "rule_id": str(r.rule_id),
+_RULE_LOADER = RuleLoader()
+
+
+def _derive_e2_rule_metadata(r: Detection_Rule) -> tuple[str, Any]:
+    """Resolves the exact E2 algorithm and parsed condition via RuleLoader without inventing fields."""
+    parsed_cond: Any = r.detection_condition
+    if isinstance(parsed_cond, str):
+        try:
+            parsed_cond = json.loads(parsed_cond)
+        except Exception:
+            pass
+
+    raw_dict = {
+        "rule_id": r.rule_id,
         "rule_name": r.rule_name,
         "suspicious_activity": r.suspicious_activity,
         "protocol": r.protocol,
         "detection_condition": r.detection_condition,
+        "threshold_value": r.threshold_value,
+        "time_window_seconds": r.time_window_seconds,
+        "severity": r.severity,
+        "is_enabled": bool(r.is_enabled),
+    }
+    try:
+        rule_def = _RULE_LOADER.validate_and_parse_rule(raw_dict)
+        return rule_def.algorithm.value, parsed_cond
+    except Exception:
+        return "Not available", parsed_cond
+
+
+def _format_rule(
+    r: Detection_Rule,
+    evaluations_count: Optional[int] = None,
+    matches_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    algorithm, parsed_cond = _derive_e2_rule_metadata(r)
+    payload: Dict[str, Any] = {
+        "rule_id": str(r.rule_id),
+        "internal_id": r.rule_id,
+        "rule_name": r.rule_name,
+        "suspicious_activity": r.suspicious_activity,
+        "protocol": r.protocol,
+        "detection_condition": r.detection_condition,
+        "parsed_condition": parsed_cond,
+        "algorithm": algorithm,
         "severity": r.severity,
         "threshold_value": r.threshold_value,
         "time_window_seconds": r.time_window_seconds,
-        "is_enabled": r.is_enabled,
-        "is_active": r.is_enabled,
+        "is_enabled": bool(r.is_enabled),
+        "is_active": bool(r.is_enabled),
         "description": r.suspicious_activity,
     }
+    if evaluations_count is not None:
+        payload["evaluations_count"] = evaluations_count
+    if matches_count is not None:
+        payload["matches_count"] = matches_count
+    return payload
+
+
+def _build_rule_filters(
+    search: Optional[str] = None,
+    severity: Optional[str] = None,
+    is_enabled: Optional[Union[str, bool]] = None,
+) -> List[Any]:
+    filters: List[Any] = []
+    if isinstance(severity, str) and severity.strip() and severity.strip().upper() != "ALL":
+        filters.append(func.upper(Detection_Rule.severity) == severity.strip().upper())
+
+    if is_enabled is not None and str(is_enabled).strip() != "" and str(is_enabled).strip().upper() != "ALL":
+        enabled_bool = (
+            is_enabled
+            if isinstance(is_enabled, bool)
+            else str(is_enabled).strip().lower() in ("true", "1", "enabled")
+        )
+        filters.append(Detection_Rule.is_enabled.is_(enabled_bool))
+
+    if isinstance(search, str) and search.strip():
+        q = f"%{search.strip()}%"
+        filters.append(
+            or_(
+                Detection_Rule.rule_name.ilike(q),
+                Detection_Rule.suspicious_activity.ilike(q),
+                Detection_Rule.protocol.ilike(q),
+                cast(Detection_Rule.rule_id, String).ilike(q),
+            )
+        )
+    return filters
+
+
+def _resolve_rule_order(sort_by: Optional[str], sort_dir: Optional[str]) -> Any:
+    sort_map = {
+        "rule_id": Detection_Rule.rule_id,
+        "rule_name": Detection_Rule.rule_name,
+        "severity": Detection_Rule.severity,
+        "is_enabled": Detection_Rule.is_enabled,
+        "is_active": Detection_Rule.is_enabled,
+        "protocol": Detection_Rule.protocol,
+        "threshold_value": Detection_Rule.threshold_value,
+    }
+    key = sort_by.strip() if isinstance(sort_by, str) and sort_by.strip() else "rule_id"
+    col = sort_map.get(key, Detection_Rule.rule_id)
+    direction = sort_dir.strip().lower() if isinstance(sort_dir, str) and sort_dir.strip() else "asc"
+    return col.desc() if direction == "desc" else col.asc()
+
+
+def _get_rule_eval_counts(session, rule_ids: List[int]) -> Dict[int, tuple[int, int]]:
+    if not rule_ids:
+        return {}
+    rows = session.execute(
+        select(
+            Detection_Result.rule_id,
+            func.count(Detection_Result.result_id),
+            func.coalesce(
+                func.sum(case((Detection_Result.rule_match_status.is_(True), 1), else_=0)),
+                0,
+            ),
+        )
+        .where(Detection_Result.rule_id.in_(rule_ids))
+        .group_by(Detection_Result.rule_id)
+    ).all()
+    return {int(rid): (int(tot), int(matched)) for rid, tot, matched in rows}
 
 
 def _format_result(
@@ -128,23 +236,151 @@ def _resolve_batch_for_user(
 # ==============================================================================
 
 @router.get("/rules")
-def get_detection_rules() -> List[Dict[str, Any]]:
-    """Retrieve all detection rules with their current enablement status."""
+def get_detection_rules(
+    search: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    is_enabled: Optional[Union[str, bool]] = Query(None),
+    sort_by: Optional[str] = Query("rule_id"),
+    sort_dir: Optional[str] = Query("asc"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(500, ge=1, le=1000),
+    authorization: Optional[str] = Header(None),
+) -> List[Dict[str, Any]]:
+    """Retrieve detection rules directly from PostgreSQL with optional filter/sort parameters."""
     with SessionLocal() as session:
+        authenticate_bearer_header(authorization, session)
+        stmt = select(Detection_Rule)
+        for cond in _build_rule_filters(search=search, severity=severity, is_enabled=is_enabled):
+            stmt = stmt.where(cond)
+        order_expr = _resolve_rule_order(sort_by, sort_dir)
+        rules = list(
+            session.scalars(
+                stmt.order_by(order_expr, Detection_Rule.rule_id.asc()).offset(offset).limit(limit)
+            ).all()
+        )
+        counts_map = _get_rule_eval_counts(session, [r.rule_id for r in rules])
+        return [
+            _format_rule(
+                r,
+                evaluations_count=counts_map.get(r.rule_id, (0, 0))[0],
+                matches_count=counts_map.get(r.rule_id, (0, 0))[1],
+            )
+            for r in rules
+        ]
+
+
+@router.get("/rules/summary")
+def get_detection_rules_summary(
+    search: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    is_enabled: Optional[Union[str, bool]] = Query(None),
+    sort_by: Optional[str] = Query("rule_id"),
+    sort_dir: Optional[str] = Query("asc"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(25, ge=1, le=500),
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Retrieve paginated PostgreSQL detection rules alongside enabled/disabled/severity counts."""
+    with SessionLocal() as session:
+        authenticate_bearer_header(authorization, session)
+
+        # Overall counts from detection_rules (plus search/severity if applied, before enabled filter)
+        overall_row = session.execute(
+            select(
+                func.count(Detection_Rule.rule_id),
+                func.coalesce(func.sum(case((Detection_Rule.is_enabled.is_(True), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((Detection_Rule.is_enabled.is_(False), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((func.upper(Detection_Rule.severity) == "CRITICAL", 1), else_=0)), 0),
+                func.coalesce(func.sum(case((func.upper(Detection_Rule.severity) == "HIGH", 1), else_=0)), 0),
+                func.coalesce(func.sum(case((func.upper(Detection_Rule.severity) == "MEDIUM", 1), else_=0)), 0),
+                func.coalesce(func.sum(case((func.upper(Detection_Rule.severity) == "LOW", 1), else_=0)), 0),
+            )
+        ).one()
+
+        filters = _build_rule_filters(search=search, severity=severity, is_enabled=is_enabled)
+        count_stmt = select(func.count(Detection_Rule.rule_id))
+        data_stmt = select(Detection_Rule)
+        for cond in filters:
+            count_stmt = count_stmt.where(cond)
+            data_stmt = data_stmt.where(cond)
+
+        total = int(session.scalar(count_stmt) or 0)
+        offset = (page - 1) * limit
+        order_expr = _resolve_rule_order(sort_by, sort_dir)
+        rules = list(
+            session.scalars(
+                data_stmt.order_by(order_expr, Detection_Rule.rule_id.asc()).offset(offset).limit(limit)
+            ).all()
+        )
+        counts_map = _get_rule_eval_counts(session, [r.rule_id for r in rules])
+        items = [
+            _format_rule(
+                r,
+                evaluations_count=counts_map.get(r.rule_id, (0, 0))[0],
+                matches_count=counts_map.get(r.rule_id, (0, 0))[1],
+            )
+            for r in rules
+        ]
+        total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
+
+        return {
+            "total": total,
+            "total_rules": int(overall_row[0] or 0),
+            "enabled_count": int(overall_row[1] or 0),
+            "disabled_count": int(overall_row[2] or 0),
+            "severity_counts": {
+                "CRITICAL": int(overall_row[3] or 0),
+                "HIGH": int(overall_row[4] or 0),
+                "MEDIUM": int(overall_row[5] or 0),
+                "LOW": int(overall_row[6] or 0),
+            },
+            "page": page,
+            "limit": limit,
+            "total_pages": total_pages,
+            "items": items,
+        }
+
+
+@router.get("/rules/{rule_id}")
+def get_detection_rule_by_id(
+    rule_id: str,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Retrieve full PostgreSQL details and E2 algorithm mapping for a single detection rule."""
+    with SessionLocal() as session:
+        authenticate_bearer_header(authorization, session)
         repo = RuleRepository(session)
-        rules = repo.list_all(limit=500)
-        return [_format_rule(r) for r in rules]
+        target_rule = repo.get_by_id(int(rule_id)) if rule_id.isdigit() else None
+        if not target_rule:
+            target_rule = repo.get_by_name(rule_id)
+        if not target_rule:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Detection rule '{rule_id}' not found.",
+            )
+        counts_map = _get_rule_eval_counts(session, [target_rule.rule_id])
+        ev_cnt, m_cnt = counts_map.get(target_rule.rule_id, (0, 0))
+        return _format_rule(target_rule, evaluations_count=ev_cnt, matches_count=m_cnt)
 
 
 @router.post("/rules/{rule_id}/toggle")
 @router.patch("/rules/{rule_id}/toggle")
-def toggle_detection_rule(rule_id: str) -> Dict[str, Any]:
-    """Toggle a detection rule's enabled/active state."""
+def toggle_detection_rule(
+    rule_id: str,
+    payload: Optional[Dict[str, Any]] = Body(None),
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Toggle or explicitly set a detection rule's enabled state in PostgreSQL (Admin only)."""
     with SessionLocal() as session:
+        current_user = authenticate_bearer_header(authorization, session)
+        if not is_admin_user(current_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Only administrators can enable or disable detection rules.",
+            )
+
         repo = RuleRepository(session)
-        target_rule = None
-        if rule_id.isdigit():
-            target_rule = repo.get_by_id(int(rule_id))
+        target_rule = repo.get_by_id(int(rule_id)) if rule_id.isdigit() else None
         if not target_rule:
             target_rule = repo.get_by_name(rule_id)
 
@@ -154,10 +390,16 @@ def toggle_detection_rule(rule_id: str) -> Dict[str, Any]:
                 detail=f"Detection rule '{rule_id}' not found.",
             )
 
-        new_state = not target_rule.is_enabled
+        if isinstance(payload, dict) and "is_enabled" in payload:
+            new_state = bool(payload["is_enabled"])
+        else:
+            new_state = not target_rule.is_enabled
+
         updated = repo.set_enabled(target_rule.rule_id, new_state)
         session.commit()
-        return _format_rule(updated)
+        counts_map = _get_rule_eval_counts(session, [updated.rule_id])
+        ev_cnt, m_cnt = counts_map.get(updated.rule_id, (0, 0))
+        return _format_rule(updated, evaluations_count=ev_cnt, matches_count=m_cnt)
 
 
 # ==============================================================================

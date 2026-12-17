@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -20,6 +20,7 @@ import {
   Shield,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { apiRequest } from '../services/api';
 
 export default function Sidebar({
   isOpen,
@@ -28,6 +29,19 @@ export default function Sidebar({
   onToggleCollapse,
 }) {
   const { user, isAdmin, switchRole } = useAuth();
+  const [systemStatus, setSystemStatus] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest('/api/health')
+      .then((res) => {
+        if (active && res) setSystemStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const navItems = [
     {
@@ -144,7 +158,7 @@ export default function Sidebar({
 
       {/* Sidebar Container */}
       <aside
-        className={`bg-white border-r border-border flex flex-col transition-all duration-300 ease-in-out select-none
+        className={`bg-white border-r border-border flex flex-col transition-all duration-300 ease-in-out select-none print:hidden
           /* Mobile styles: slide-in fixed drawer */
           fixed inset-y-0 left-0 z-50 w-64 shadow-2xl lg:shadow-none
           lg:static lg:h-screen lg:sticky lg:top-0
@@ -355,10 +369,18 @@ export default function Sidebar({
           {!isCollapsed && (
             <div className="flex items-center justify-between text-[10px] font-mono text-muted px-1 pt-1">
               <span className="flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-primary" />
-                API: Nominal
+                <span className={`w-1.5 h-1.5 rounded-full ${systemStatus?.status === 'UP' ? 'bg-primary' : 'bg-amber-500'}`} />
+                API: {systemStatus?.status === 'UP' ? 'Nominal' : 'Checking'}
               </span>
-              <span>SQLite E3: WAL</span>
+              <span>
+                {systemStatus?.database_type === 'PostgreSQL'
+                  ? 'PostgreSQL E3'
+                  : systemStatus?.database_type === 'SQLite'
+                  ? 'SQLite E3: WAL'
+                  : systemStatus?.database_type
+                  ? `${systemStatus.database_type} E3`
+                  : 'E3: Connecting'}
+              </span>
             </div>
           )}
         </div>

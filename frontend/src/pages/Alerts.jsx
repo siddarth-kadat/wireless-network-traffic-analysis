@@ -1,276 +1,217 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
+  AlertCircle,
   Search,
   Clock,
-  Eye,
   Download,
   Shield,
   ExternalLink,
   ChevronLeft,
   ChevronRight,
-  Zap,
   Info,
+  RefreshCw,
+  CheckCircle2,
+  Eye,
+  XCircle,
+  ArrowUpDown,
 } from 'lucide-react';
 import StatusBadge from '../components/StatusBadge';
 import { alertService } from '../services/alertService';
 
+const PAGE_SIZE = 10;
+
 export default function Alerts() {
+  const navigate = useNavigate();
+
   const [alerts, setAlerts] = useState([]);
+  const [totalFiltered, setTotalFiltered] = useState(0);
+  const [totalAlerts, setTotalAlerts] = useState(0);
+  const [severityCounts, setSeverityCounts] = useState({
+    CRITICAL: 0,
+    HIGH: 0,
+    MEDIUM: 0,
+    LOW: 0,
+  });
+  const [statusCounts, setStatusCounts] = useState({
+    NEW: 0,
+    INVESTIGATING: 0,
+    ACKNOWLEDGED: 0,
+    ESCALATED: 0,
+    RESOLVED: 0,
+    FALSE_POSITIVE: 0,
+  });
+  const [unackCriticals, setUnackCriticals] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [currentPage, setCurrentPage] = useState(1);
+
   const [loading, setLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState('');
+  const [actionBanner, setActionBanner] = useState(null);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
+
   const [selectedAlert, setSelectedAlert] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [timeRange, setTimeRange] = useState('all');
   const [activeTab, setActiveTab] = useState('ALL');
   const [severityFilter, setSeverityFilter] = useState('ALL');
-  const [newNote, setNewNote] = useState('');
-  const [triageHistory, setTriageHistory] = useState([
-    {
-      title: 'Automated Alert Generated (E4)',
-      time: '14:32:09',
-      desc: 'Breached rule R-WLAN-04 with confidence score 99.4%. Pushed to SOC Queue.',
-      color: 'bg-error',
-    },
-    {
-      title: 'Triage Assigned to Tier 3 SecOps',
-      time: '14:32:15',
-      desc: 'System auto-routed alert to Alex Rivera (Network Administrator).',
-      color: 'bg-primary',
-    },
-    {
-      title: 'Pre-Containment Network Isolation Check',
-      time: '14:33:02',
-      desc: 'Access switch VLAN isolation pending analyst manual confirmation.',
-      color: 'bg-tertiary',
-    },
-  ]);
+  const [sortDir, setSortDir] = useState('desc');
+  const [autoSync, setAutoSync] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
-  // Demo alert queue matching Backlinko Clean Growth layout
-  const SAMPLE_ALERTS = [
-    {
-      alert_id: 'ALT-8841',
-      result_id: 'RES-4102',
-      name: 'WPA2 4-Way Handshake Cracking',
-      rule: 'R-WLAN-04 // Replay Anomaly',
-      rule_full: 'R-WLAN-04 (Handshake Replay Anomaly)',
-      severity: 'CRITICAL',
-      status: 'NEW',
-      time: '14:32:09 UTC 2025-05-14',
-      time_short: '14:32:09 UTC',
-      src_mac: 'a4:c3:f0:88:91:2c',
-      src_vendor: 'Espressif Inc (Spoofed)',
-      target_bssid: '00:26:86:f1:40:9a',
-      target_ap: 'Cisco Meraki MR56 HQ-WLAN',
-      ssid: 'CORP_EMPLOYEE_5G',
-      channel: 'Channel 44 // 5.220 GHz (80MHz)',
-      frame_type: 'EAPoL Key Exchange SubType: Message 1 / Message 2',
-      observed_rate: '84 frames / 1.2 sec',
-      trigger_policy: 'Normal: < 2 frames / s | Trigger Policy: > 10 frames / 2.0s',
-      log_id: 'LOG-9941828',
-      hex_dump: `0000 88 42 00 00 00 26 86 f1 40 9a a4 c3 f0 88
-91 2c .B...&..@...
-0010 00 26 86 f1 40 9a 30 71 88 8e 02 03 00 5f
-02 88 .&..@.0q....._..
-0020 8a 00 10 00 00 00 00 00 00 00 00 01 f4 a8 bc
-11 09 ............
-0030 9c e1 42 5c 00 00 00 00 00 00 00 00 00 00 00
-00 00 ..B.............
-0040 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-00 00 ................`,
+  const fetchAlerts = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!silent) setLoading(true);
+      setErrorMessage('');
+      try {
+        const params = {
+          page: currentPage,
+          limit: PAGE_SIZE,
+          sort_by: 'alert_timestamp',
+          sort_dir: sortDir,
+          time_range: timeRange,
+        };
+        if (severityFilter !== 'ALL') {
+          params.severity = severityFilter;
+        }
+        if (activeTab !== 'ALL') {
+          params.status = activeTab;
+        }
+        if (searchQuery.trim()) {
+          params.search = searchQuery.trim();
+        }
+
+        const res = await alertService.getAlerts(params);
+        const items = res.items || [];
+        setAlerts(items);
+        setTotalFiltered(res.total ?? items.length);
+        setTotalAlerts(res.total_alerts ?? res.total ?? items.length);
+        setSeverityCounts(res.severity_counts || { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 });
+        setStatusCounts(
+          res.status_counts || {
+            NEW: 0,
+            INVESTIGATING: 0,
+            ACKNOWLEDGED: 0,
+            ESCALATED: 0,
+            RESOLVED: 0,
+            FALSE_POSITIVE: 0,
+          }
+        );
+        setUnackCriticals(res.unacknowledged_criticals ?? 0);
+        setTotalPages(res.total_pages ?? 1);
+
+        setSelectedAlert((prev) => {
+          if (items.length === 0) return null;
+          if (!prev) return items[0];
+          return items.find((item) => item.alert_id === prev.alert_id) || items[0];
+        });
+      } catch (err) {
+        console.error('Failed to fetch alerts from PostgreSQL:', err);
+        setAlerts([]);
+        setTotalFiltered(0);
+        setTotalAlerts(0);
+        setTotalPages(1);
+        setSelectedAlert(null);
+        setErrorMessage(err?.message || 'Unable to fetch security alerts from PostgreSQL.');
+      } finally {
+        if (!silent) setLoading(false);
+      }
     },
-    {
-      alert_id: 'ALT-8840',
-      result_id: 'RES-4099',
-      name: '802.11 Deauth Broadcast Flood',
-      rule: 'R-WLAN-01 // Disassoc Rate',
-      rule_full: 'R-WLAN-01 (Deauth Flood Anomaly)',
-      severity: 'CRITICAL',
-      status: 'INVESTIGATING',
-      time: '14:28:44 UTC 2025-05-14',
-      time_short: '14:28:44 UTC',
-      src_mac: '00:14:22:01:23:45',
-      src_vendor: 'Intel Wireless NIC',
-      target_bssid: 'ff:ff:ff:ff:ff:ff',
-      target_ap: 'Broadcast Gateway AP',
-      ssid: 'Corp-Guest-Secure',
-      channel: 'Channel 6 // 2.437 GHz (20MHz)',
-      frame_type: 'Management Deauthentication (Reason 7: Class 3 frame received from nonassociated STA)',
-      observed_rate: '142 frames / 1.0 sec',
-      trigger_policy: 'Normal: < 5 frames / s | Trigger Policy: > 30 frames / 2.0s',
-      log_id: 'LOG-9941810',
-      hex_dump: `0000 c0 00 00 00 ff ff ff ff ff ff 00 14 22 01
-23 45 ............#E
-0010 00 14 22 01 23 45 00 00 07 00 ..#E....`,
-    },
-    {
-      alert_id: 'ALT-8839',
-      result_id: 'RES-4095',
-      name: 'Rogue AP Beacon Spoofing',
-      rule: 'R-WLAN-03 // Evil Twin Detect',
-      rule_full: 'R-WLAN-03 (BSSID Spoofing Vector)',
-      severity: 'HIGH',
-      status: 'NEW',
-      time: '14:15:10 UTC 2025-05-14',
-      time_short: '14:15:10 UTC',
-      src_mac: '6c:5e:3b:88:91:02',
-      src_vendor: 'Unknown / Fake OUI',
-      target_bssid: '00:26:86:f1:40:9a',
-      target_ap: 'Enterprise-Executive',
-      ssid: 'Enterprise-Executive',
-      channel: 'Channel 44 // 5.220 GHz (80MHz)',
-      frame_type: 'Beacon Frame with conflicting capability flags',
-      observed_rate: '10 beacons / sec',
-      trigger_policy: 'Trigger Policy: Duplicate SSID with non-registered OUI',
-      log_id: 'LOG-9941790',
-      hex_dump: `0000 80 00 00 00 ff ff ff ff ff ff 6c 5e 3b 88
-91 02 ............l^;.`,
-    },
-    {
-      alert_id: 'ALT-8838',
-      result_id: 'RES-4088',
-      name: 'Excessive Probe Request Burst',
-      rule: 'R-WLAN-07 // Reconnaissance Scan',
-      rule_full: 'R-WLAN-07 (Probe Request Burst Rate)',
-      severity: 'MEDIUM',
-      status: 'INVESTIGATING',
-      time: '13:58:22 UTC 2025-05-14',
-      time_short: '13:58:22 UTC',
-      src_mac: '50:3e:aa:11:22:33',
-      src_vendor: 'Realtek Semiconductor Corp',
-      target_bssid: 'ff:ff:ff:ff:ff:ff',
-      target_ap: 'Wildcard Probe',
-      ssid: 'Wildcard SSID Broadcast',
-      channel: 'Channel 6 // 2.437 GHz',
-      frame_type: 'Probe Request SSID Wildcard Sweep',
-      observed_rate: '450 requests / 5 sec',
-      trigger_policy: 'Trigger Policy: > 100 probes / 5.0s',
-      log_id: 'LOG-9941740',
-      hex_dump: `0000 40 00 00 00 ff ff ff ff ff ff 50 3e aa 11
-22 33 @.........P>.."3`,
-    },
-    {
-      alert_id: 'ALT-8837',
-      result_id: 'RES-4079',
-      name: 'KARMA Attack SSID Beacon Response',
-      rule: 'R-WLAN-09 // Man-In-The-Middle',
-      rule_full: 'R-WLAN-09 (KARMA Adaptive Beacon Response)',
-      severity: 'HIGH',
-      status: 'RESOLVED',
-      time: '13:42:01 UTC 2025-05-14',
-      time_short: '13:42:01 UTC',
-      src_mac: '00:c0:ca:98:76:54',
-      src_vendor: 'Alfa Network Wireless',
-      target_bssid: 'a4:c3:f0:88:91:2c',
-      target_ap: 'Hostapd Rogue Node',
-      ssid: 'CORP_EMPLOYEE_5G',
-      channel: 'Channel 11 // 2.462 GHz',
-      frame_type: 'Probe Response dynamically matching requested SSID',
-      observed_rate: '12 probe responses in 1.0s',
-      trigger_policy: 'Trigger Policy: AP responding to probe without prior announcement',
-      log_id: 'LOG-9941710',
-      hex_dump: `0000 50 00 00 00 a4 c3 f0 88 91 2c 00 c0 ca 98
-76 54 P......,...vT`,
-    },
-    {
-      alert_id: 'ALT-8836',
-      result_id: 'RES-4061',
-      name: 'Weak IV / WEP Frame Injection',
-      rule: 'R-WLAN-12 // Legacy Weakness',
-      rule_full: 'R-WLAN-12 (Weak Initialization Vector)',
-      severity: 'LOW',
-      status: 'RESOLVED',
-      time: '13:11:15 UTC 2025-05-14',
-      time_short: '13:11:15 UTC',
-      src_mac: '00:11:22:33:44:55',
-      src_vendor: 'Legacy 802.11b Adapter',
-      target_bssid: '00:14:22:01:23:45',
-      target_ap: 'Legacy Subnet AP',
-      ssid: 'Legacy-Inventory-IoT',
-      channel: 'Channel 1 // 2.412 GHz',
-      frame_type: 'Encrypted Data with repeated IV sequence',
-      observed_rate: '2 weak IVs detected',
-      trigger_policy: 'Trigger Policy: Weak IV FMS key reconstruction risk',
-      log_id: 'LOG-9941650',
-      hex_dump: `0000 08 41 00 00 00 14 22 01 23 45 00 11 22 33
-44 55 .A....".#E.."3DU`,
-    },
-  ];
+    [currentPage, sortDir, timeRange, severityFilter, activeTab, searchQuery]
+  );
 
   useEffect(() => {
-    async function init() {
-      setLoading(true);
-      try {
-        const live = await alertService.getAlerts();
-        if (live && live.length > 0) {
-          const merged = SAMPLE_ALERTS.map((sample, idx) => {
-            const apiAlert = live[idx];
-            return apiAlert ? { ...sample, ...apiAlert } : sample;
-          });
-          setAlerts(merged);
-          setSelectedAlert(merged[0]);
-        } else {
-          setAlerts(SAMPLE_ALERTS);
-          setSelectedAlert(SAMPLE_ALERTS[0]);
-        }
-      } catch (e) {
-        setAlerts(SAMPLE_ALERTS);
-        setSelectedAlert(SAMPLE_ALERTS[0]);
-      } finally {
-        setLoading(false);
+    fetchAlerts();
+  }, [fetchAlerts]);
+
+  useEffect(() => {
+    if (!autoSync) return undefined;
+    const timer = setInterval(() => {
+      fetchAlerts({ silent: true });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [autoSync, fetchAlerts]);
+
+  const handleSelectAlert = async (row) => {
+    setSelectedAlert(row);
+    try {
+      const fresh = await alertService.getAlertById(row.alert_id);
+      if (fresh) {
+        setSelectedAlert(fresh);
       }
+    } catch (err) {
+      console.error('Failed to refresh selected alert:', err);
     }
-    init();
-  }, []);
+  };
 
   const handleUpdateStatus = async (alertId, newStatus) => {
-    await alertService.updateAlertStatus(alertId, newStatus);
-    setAlerts((prev) =>
-      prev.map((a) => (a.alert_id === alertId ? { ...a, status: newStatus } : a))
-    );
-    if (selectedAlert?.alert_id === alertId) {
-      setSelectedAlert((prev) => ({ ...prev, status: newStatus }));
-      setTriageHistory((prev) => [
-        {
-          title: `Status Changed to ${newStatus}`,
-          time: new Date().toLocaleTimeString(),
-          desc: `Updated by Alex Rivera.`,
-          color: newStatus === 'RESOLVED' ? 'bg-primary' : 'bg-secondary',
-        },
-        ...prev,
-      ]);
+    setUpdatingStatus(true);
+    setActionBanner(null);
+    try {
+      const updated = await alertService.updateAlertStatus(alertId, newStatus);
+      setSelectedAlert(updated);
+      setAlerts((prev) => prev.map((a) => (a.alert_id === alertId ? updated : a)));
+      setActionBanner({
+        type: 'success',
+        text: `Alert ${alertId.slice(0, 8)} updated to ${updated.alert_status} in PostgreSQL.`,
+      });
+      await fetchAlerts({ silent: true });
+    } catch (err) {
+      setActionBanner({
+        type: 'error',
+        text: err?.message || `Failed to update alert ${alertId} in PostgreSQL.`,
+      });
+    } finally {
+      setUpdatingStatus(false);
     }
   };
 
-  const handlePostNote = (e) => {
-    e.preventDefault();
-    if (!newNote.trim()) return;
-    setTriageHistory((prev) => [
-      {
-        title: 'Analyst Forensic Note Added',
-        time: new Date().toLocaleTimeString(),
-        desc: newNote.trim(),
-        color: 'bg-primary',
-      },
-      ...prev,
-    ]);
-    setNewNote('');
+  const handleExport = async (format) => {
+    setExporting(true);
+    setActionBanner(null);
+    try {
+      const params = { time_range: timeRange };
+      if (severityFilter !== 'ALL') params.severity = severityFilter;
+      if (activeTab !== 'ALL') params.status = activeTab;
+      if (searchQuery.trim()) params.search = searchQuery.trim();
+
+      const blob = await alertService.exportAlerts(params, format);
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = format === 'stix' ? 'netwatch_alerts_stix.json' : 'netwatch_alerts.csv';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      setActionBanner({
+        type: 'error',
+        text: err?.message || 'Failed to export alerts from PostgreSQL.',
+      });
+    } finally {
+      setExporting(false);
+    }
   };
 
-  const filteredAlerts = alerts.filter((a) => {
-    if (activeTab === 'New' && a.status !== 'NEW') return false;
-    if (activeTab === 'Investigating' && a.status !== 'INVESTIGATING') return false;
-    if (activeTab === 'Resolved' && a.status !== 'RESOLVED') return false;
-    if (severityFilter !== 'ALL' && a.severity !== severityFilter) return false;
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      return (
-        a.alert_id.toLowerCase().includes(q) ||
-        a.name?.toLowerCase().includes(q) ||
-        a.rule?.toLowerCase().includes(q) ||
-        a.src_mac?.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+  const formatTimestamp = (iso) => {
+    if (!iso) return 'Not available';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString();
+  };
+
+  const investigatingCount =
+    (statusCounts.INVESTIGATING || 0) + (statusCounts.ACKNOWLEDGED || 0);
+  const resolvedCount =
+    (statusCounts.RESOLVED || 0) + (statusCounts.FALSE_POSITIVE || 0);
+
+  const detEvidence =
+    selectedAlert?.detection_evidence ||
+    selectedAlert?.alert_details?.detection_evidence ||
+    null;
+  const wirelessMeta = selectedAlert?.wireless || null;
 
   return (
     <div className="space-y-6">
@@ -284,27 +225,99 @@ export default function Alerts() {
             Alert Management
           </h1>
           <p className="text-sm text-muted mt-1">
-            Enterprise incident investigation and response triage station generated by Alert Generation Engine (E4)
+            Live incident investigation and triage queue persisted by Alert Generation Engine (E4) through E3 in PostgreSQL
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          <div className="px-3.5 py-1.5 rounded-full bg-error/10 border border-error/20 text-error text-xs font-bold flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-error animate-pulse" />
-            <span>4 UNACKNOWLEDGED CRITICALS</span>
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            className={`px-3.5 py-1.5 rounded-full border text-xs font-bold flex items-center gap-2 ${
+              unackCriticals > 0
+                ? 'bg-error/10 border-error/20 text-error'
+                : 'bg-subtle border-border text-muted'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                unackCriticals > 0 ? 'bg-error animate-pulse' : 'bg-muted'
+              }`}
+            />
+            <span>{unackCriticals.toLocaleString()} UNACKNOWLEDGED CRITICALS</span>
           </div>
-          <div className="px-3 py-1.5 rounded-md bg-subtle border border-border text-secondary text-xs font-medium">
-            Auto-Sync (3s)
-          </div>
+
+          <button
+            type="button"
+            onClick={() => setAutoSync((prev) => !prev)}
+            className={`px-3 py-1.5 rounded-md border text-xs font-medium transition ${
+              autoSync
+                ? 'bg-primary/10 border-primary/30 text-primary font-bold'
+                : 'bg-subtle border-border text-secondary hover:bg-white'
+            }`}
+          >
+            Auto-Sync (5s): {autoSync ? 'ON' : 'OFF'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => fetchAlerts()}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-white hover:bg-subtle border border-border text-secondary text-xs font-bold transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-muted ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
         </div>
       </div>
 
-      {/* 5 Summary Metric Boxes */}
+      {/* API Error Banner */}
+      {errorMessage && (
+        <div className="p-4 rounded-md bg-error/10 border border-error/20 text-xs text-error flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-5 h-5 flex-shrink-0" />
+            <span className="font-medium">{errorMessage}</span>
+          </div>
+          <button
+            onClick={() => fetchAlerts()}
+            className="px-3 py-1 rounded bg-white border border-error/30 text-error font-bold hover:bg-error/5 transition"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Action Confirmation / Error Banner */}
+      {actionBanner && (
+        <div
+          className={`p-3.5 rounded-md border text-xs flex items-center justify-between gap-3 ${
+            actionBanner.type === 'success'
+              ? 'bg-primary/10 border-primary/20 text-primary'
+              : 'bg-error/10 border-error/20 text-error'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {actionBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+            )}
+            <span className="font-semibold">{actionBanner.text}</span>
+          </div>
+          <button
+            onClick={() => setActionBanner(null)}
+            className="text-xs underline font-bold"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* 5 Summary Metric Boxes (Live PostgreSQL Counts) */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
         <div className="p-5 rounded-md bg-white border border-border flex items-center justify-between">
           <div>
             <div className="text-xs font-bold text-muted uppercase tracking-wider">TOTAL ALERTS</div>
-            <div className="text-2xl font-extrabold text-secondary mt-1">42</div>
+            <div className="text-2xl font-extrabold text-secondary mt-1">
+              {totalAlerts.toLocaleString()}
+            </div>
           </div>
           <Shield className="w-6 h-6 text-primary" />
         </div>
@@ -315,7 +328,9 @@ export default function Alerts() {
               <span>CRITICAL</span>
               <span className="w-2 h-2 rounded-full bg-error" />
             </div>
-            <div className="text-2xl font-extrabold text-error mt-1">04</div>
+            <div className="text-2xl font-extrabold text-error mt-1">
+              {(severityCounts.CRITICAL ?? 0).toLocaleString()}
+            </div>
           </div>
           <AlertTriangle className="w-6 h-6 text-error" />
         </div>
@@ -323,7 +338,9 @@ export default function Alerts() {
         <div className="p-5 rounded-md bg-white border border-tertiary/30 flex items-center justify-between">
           <div>
             <div className="text-xs font-bold text-tertiary uppercase tracking-wider">HIGH</div>
-            <div className="text-2xl font-extrabold text-tertiary mt-1">11</div>
+            <div className="text-2xl font-extrabold text-tertiary mt-1">
+              {(severityCounts.HIGH ?? 0).toLocaleString()}
+            </div>
           </div>
           <AlertTriangle className="w-6 h-6 text-tertiary" />
         </div>
@@ -331,7 +348,9 @@ export default function Alerts() {
         <div className="p-5 rounded-md bg-white border border-amber-300 flex items-center justify-between">
           <div>
             <div className="text-xs font-bold text-amber-700 uppercase tracking-wider">MEDIUM</div>
-            <div className="text-2xl font-extrabold text-amber-700 mt-1">15</div>
+            <div className="text-2xl font-extrabold text-amber-700 mt-1">
+              {(severityCounts.MEDIUM ?? 0).toLocaleString()}
+            </div>
           </div>
           <Clock className="w-6 h-6 text-amber-600" />
         </div>
@@ -339,7 +358,9 @@ export default function Alerts() {
         <div className="p-5 rounded-md bg-white border border-primary/30 flex items-center justify-between">
           <div>
             <div className="text-xs font-bold text-primary uppercase tracking-wider">LOW</div>
-            <div className="text-2xl font-extrabold text-primary mt-1">12</div>
+            <div className="text-2xl font-extrabold text-primary mt-1">
+              {(severityCounts.LOW ?? 0).toLocaleString()}
+            </div>
           </div>
           <Info className="w-6 h-6 text-primary" />
         </div>
@@ -349,48 +370,66 @@ export default function Alerts() {
       <div className="p-4 rounded-md bg-white border border-border flex flex-wrap items-center justify-between gap-4 text-xs">
         <div className="flex flex-wrap items-center gap-3 flex-1">
           {/* Search Input */}
-          <div className="relative w-56">
+          <div className="relative w-64">
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter by ID, rule, MAC..."
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              placeholder="Search Alert ID, Rule, IP, MAC..."
               className="w-full pl-9 pr-3 py-2 bg-white border border-border rounded-md text-xs text-secondary placeholder-muted focus:outline-none focus:border-primary"
             />
           </div>
 
-          {/* Time Filter */}
-          <select className="px-3 py-2 rounded-md bg-white border border-border text-secondary text-xs focus:outline-none focus:border-primary">
-            <option>Last 24 Hours</option>
-            <option>Last 1 Hour</option>
-            <option>Last 7 Days</option>
+          {/* Time Range Filter */}
+          <select
+            value={timeRange}
+            onChange={(e) => {
+              setTimeRange(e.target.value);
+              setCurrentPage(1);
+            }}
+            className="px-3 py-2 rounded-md bg-white border border-border text-secondary text-xs focus:outline-none focus:border-primary"
+          >
+            <option value="all">All Time</option>
+            <option value="1h">Last 1 Hour</option>
+            <option value="24h">Last 24 Hours</option>
+            <option value="7d">Last 7 Days</option>
           </select>
 
           {/* Severity Filter */}
           <select
             value={severityFilter}
-            onChange={(e) => setSeverityFilter(e.target.value)}
+            onChange={(e) => {
+              setSeverityFilter(e.target.value);
+              setCurrentPage(1);
+            }}
             className="px-3 py-2 rounded-md bg-white border border-border text-secondary text-xs focus:outline-none focus:border-primary"
           >
             <option value="ALL">Severity: All</option>
-            <option value="CRITICAL">Critical Only</option>
+            <option value="CRITICAL">Critical</option>
             <option value="HIGH">High</option>
             <option value="MEDIUM">Medium</option>
             <option value="LOW">Low</option>
           </select>
 
           {/* Status Tabs */}
-          <div className="flex items-center gap-1.5 pl-3 border-l border-border">
+          <div className="flex flex-wrap items-center gap-1.5 pl-3 border-l border-border">
             {[
-              { id: 'ALL', label: 'ALL (42)' },
-              { id: 'New', label: 'New (18)' },
-              { id: 'Investigating', label: 'Investigating (14)' },
-              { id: 'Resolved', label: 'Resolved (10)' },
+              { id: 'ALL', label: `ALL (${totalAlerts.toLocaleString()})` },
+              { id: 'NEW', label: `New (${(statusCounts.NEW ?? 0).toLocaleString()})` },
+              { id: 'INVESTIGATING', label: `Investigating (${investigatingCount.toLocaleString()})` },
+              { id: 'ESCALATED', label: `Escalated (${(statusCounts.ESCALATED ?? 0).toLocaleString()})` },
+              { id: 'RESOLVED', label: `Resolved (${resolvedCount.toLocaleString()})` },
             ].map((tab) => (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  setCurrentPage(1);
+                }}
                 className={`px-3 py-1.5 rounded-md text-xs font-bold transition ${
                   activeTab === tab.id
                     ? 'bg-primary text-white'
@@ -403,16 +442,32 @@ export default function Alerts() {
           </div>
         </div>
 
-        {/* Export STIX/CSV Action */}
-        <button className="flex items-center gap-2 px-4 py-2 rounded-md bg-white hover:bg-subtle border border-border text-secondary text-xs font-bold transition">
-          <Download className="w-4 h-4 text-muted" />
-          <span>Export STIX/CSV</span>
-        </button>
+        {/* Real Export Buttons */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={exporting || totalAlerts === 0}
+            onClick={() => handleExport('csv')}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-md bg-white hover:bg-subtle border border-border text-secondary text-xs font-bold transition disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5 text-muted" />
+            <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            disabled={exporting || totalAlerts === 0}
+            onClick={() => handleExport('stix')}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-md bg-white hover:bg-subtle border border-border text-secondary text-xs font-bold transition disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5 text-muted" />
+            <span>Export STIX</span>
+          </button>
+        </div>
       </div>
 
       {/* Master-Detail Split Screen Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Triage Queue Table (5 of 12 cols on desktop) */}
+        {/* Left Column: Triage Queue Table */}
         <div className="lg:col-span-5 space-y-4">
           <div className="bg-white border border-border rounded-md overflow-hidden">
             <div className="p-4 border-b border-border bg-subtle/50 flex items-center justify-between">
@@ -422,273 +477,350 @@ export default function Alerts() {
                   TRIAGE QUEUE
                 </span>
                 <span className="px-2 py-0.5 rounded-full bg-primary/10 text-primary text-[10px] font-bold">
-                  Showing 6 prioritized
+                  {totalFiltered.toLocaleString()} total
                 </span>
               </div>
-              <span className="text-[11px] text-muted font-medium">
-                SORT: INGESTION (DESC)
-              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+                  setCurrentPage(1);
+                }}
+                className="flex items-center gap-1 text-[11px] text-muted hover:text-secondary font-medium"
+              >
+                <ArrowUpDown className="w-3 h-3" />
+                <span>TIME ({sortDir.toUpperCase()})</span>
+              </button>
             </div>
 
-            <div className="divide-y divide-border max-h-[580px] overflow-y-auto">
-              {filteredAlerts.map((row) => {
-                const isSelected = selectedAlert?.alert_id === row.alert_id;
-                return (
-                  <div
-                    key={row.alert_id}
-                    onClick={() => setSelectedAlert(row)}
-                    className={`p-4 cursor-pointer transition select-none ${
-                      isSelected
-                        ? 'bg-subtle/80 border-l-4 border-l-primary'
-                        : 'hover:bg-subtle/40 border-l-4 border-l-transparent'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-bold font-mono text-primary">{row.alert_id}</span>
-                          <span className="text-muted">/</span>
-                          <span className="text-muted font-mono">{row.result_id}</span>
+            <div className="divide-y divide-border max-h-[600px] overflow-y-auto">
+              {loading ? (
+                <div className="p-10 text-center text-xs text-muted">
+                  Loading security alerts from PostgreSQL...
+                </div>
+              ) : alerts.length === 0 ? (
+                <div className="p-10 text-center text-xs text-muted">
+                  {errorMessage
+                    ? 'Unable to display alerts because the PostgreSQL API request failed.'
+                    : 'No security alerts found in PostgreSQL matching your current filters.'}
+                </div>
+              ) : (
+                alerts.map((row) => {
+                  const isSelected = selectedAlert?.alert_id === row.alert_id;
+                  return (
+                    <div
+                      key={row.alert_id}
+                      onClick={() => handleSelectAlert(row)}
+                      className={`p-4 cursor-pointer transition select-none ${
+                        isSelected
+                          ? 'bg-subtle/80 border-l-4 border-l-primary'
+                          : 'hover:bg-subtle/40 border-l-4 border-l-transparent'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="font-bold font-mono text-primary truncate">
+                              {String(row.alert_id).slice(0, 8)}…
+                            </span>
+                            <span className="text-muted">/</span>
+                            <span className="text-muted font-mono truncate">
+                              {row.result_id ? `${String(row.result_id).slice(0, 8)}…` : 'Not available'}
+                            </span>
+                          </div>
+                          <h4 className="text-sm font-bold text-secondary leading-snug">
+                            {row.alert_type || row.suspicious_activity || 'Security Alert'}
+                          </h4>
+                          <p className="text-xs text-muted truncate">
+                            {row.rule_name || `Rule #${row.rule_id}`}
+                          </p>
+                          <p className="text-[11px] text-muted font-mono truncate">
+                            {row.source_address || row.source_mac || 'N/A'} →{' '}
+                            {row.destination_address || row.destination_mac || 'N/A'}
+                          </p>
                         </div>
-                        <h4 className="text-sm font-bold text-secondary leading-snug">
-                          {row.name}
-                        </h4>
-                        <p className="text-xs text-muted">{row.rule}</p>
-                      </div>
 
-                      <div className="text-right space-y-1.5 flex-shrink-0">
-                        <StatusBadge value={row.severity} type="severity" size="small" />
-                        <div className="text-[11px] text-muted">{row.time_short}</div>
-                        <StatusBadge value={row.status} type="status" size="small" />
+                        <div className="text-right space-y-1.5 flex-shrink-0">
+                          <StatusBadge value={row.severity} type="severity" size="small" />
+                          <div className="text-[11px] text-muted">
+                            {formatTimestamp(row.alert_timestamp)}
+                          </div>
+                          <StatusBadge value={row.status} type="status" size="small" />
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
 
-            {/* Pagination Controls */}
+            {/* Real Server Pagination Controls */}
             <div className="p-3.5 border-t border-border bg-subtle/50 flex items-center justify-between text-xs text-muted">
-              <span>Displaying 1-6 of 42 security alerts</span>
+              <span>
+                Showing {totalFiltered > 0 ? (currentPage - 1) * PAGE_SIZE + 1 : 0}–
+                {Math.min(currentPage * PAGE_SIZE, totalFiltered)} of {totalFiltered.toLocaleString()}
+              </span>
               <div className="flex items-center gap-1.5">
-                <button className="p-1 rounded-md border border-border hover:bg-subtle disabled:opacity-40">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={currentPage === 1 || loading}
+                  className="p-1 rounded-md border border-border bg-white hover:bg-subtle disabled:opacity-40"
+                >
                   <ChevronLeft className="w-3.5 h-3.5" />
                 </button>
-                <span className="px-2.5 py-0.5 rounded-md bg-primary text-white font-bold text-xs">1</span>
-                <span className="px-2.5 py-0.5 rounded-md hover:bg-subtle text-secondary text-xs">2</span>
-                <span className="px-2.5 py-0.5 rounded-md hover:bg-subtle text-secondary text-xs">3</span>
-                <button className="p-1 rounded-md border border-border hover:bg-subtle">
+                <span className="px-2 font-semibold text-secondary">
+                  Page {currentPage} of {totalPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={currentPage >= totalPages || loading}
+                  className="p-1 rounded-md border border-border bg-white hover:bg-subtle disabled:opacity-40"
+                >
                   <ChevronRight className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
           </div>
-
-          {/* Bottom Deterministic Mitigation Card */}
-          <div className="p-5 rounded-md bg-subtle border border-border flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-md bg-secondary flex items-center justify-center text-white flex-shrink-0">
-                <Zap className="w-5 h-5 text-primary" />
-              </div>
-              <div>
-                <h5 className="text-xs font-bold text-secondary leading-tight">
-                  Deterministic Mitigation Ready
-                </h5>
-                <p className="text-[11px] text-muted mt-0.5">
-                  Batch triage 4 critical Handshake &amp; Deauth events matching MITRE T1498
-                </p>
-              </div>
-            </div>
-            <button className="px-4 py-2 rounded-md bg-primary hover:bg-primary-hover text-white font-bold text-xs whitespace-nowrap transition">
-              Apply Action
-            </button>
-          </div>
         </div>
 
-        {/* Right Column: Live Inspector Detail Panel (7 of 12 cols on desktop) */}
-        {selectedAlert && (
-          <div className="lg:col-span-7 bg-white border border-border rounded-md p-6 space-y-5">
-            {/* Header: Alert ID, Badges, Title, Action Buttons */}
-            <div className="border-b border-border pb-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="text-lg font-extrabold font-mono text-secondary">{selectedAlert.alert_id}</span>
-                  <StatusBadge value={selectedAlert.severity} type="severity" />
-                  <span className="px-2.5 py-1 rounded-full bg-subtle border border-border text-secondary text-xs font-bold">
-                    STATUS: {selectedAlert.status}
+        {/* Right Column: Live Inspector Detail Panel */}
+        <div className="lg:col-span-7">
+          {!selectedAlert ? (
+            <div className="bg-white border border-border rounded-md p-10 text-center text-xs text-muted">
+              {loading
+                ? 'Loading alert details...'
+                : 'Select an alert from the triage queue to inspect its database provenance and threat evidence.'}
+            </div>
+          ) : (
+            <div className="bg-white border border-border rounded-md p-6 space-y-5">
+              {/* Header: Alert UUID, Badges, Actions */}
+              <div className="border-b border-border pb-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="text-sm font-extrabold font-mono text-secondary break-all">
+                      {selectedAlert.alert_id}
+                    </span>
+                    <StatusBadge value={selectedAlert.severity} type="severity" />
+                    <span className="px-2.5 py-1 rounded-full bg-subtle border border-border text-secondary text-xs font-bold">
+                      STATUS: {selectedAlert.alert_status}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={updatingStatus}
+                      onClick={() => handleUpdateStatus(selectedAlert.alert_id, 'INVESTIGATING')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-primary hover:bg-primary-hover text-white font-bold text-xs transition disabled:opacity-50"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Investigating</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingStatus}
+                      onClick={() => handleUpdateStatus(selectedAlert.alert_id, 'ESCALATED')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-tertiary hover:bg-tertiary-hover text-white font-bold text-xs transition disabled:opacity-50"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>Escalate</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingStatus}
+                      onClick={() => handleUpdateStatus(selectedAlert.alert_id, 'RESOLVED')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-subtle border border-border text-secondary font-bold text-xs transition disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-primary" />
+                      <span>Resolve</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingStatus}
+                      onClick={() => handleUpdateStatus(selectedAlert.alert_id, 'FALSE_POSITIVE')}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-subtle border border-border text-secondary font-bold text-xs transition disabled:opacity-50"
+                    >
+                      <XCircle className="w-3.5 h-3.5 text-muted" />
+                      <span>False Pos.</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <h2 className="text-xl font-extrabold text-secondary tracking-tight">
+                    {selectedAlert.alert_type || selectedAlert.suspicious_activity || 'Security Alert'}
+                  </h2>
+                  {selectedAlert.message && (
+                    <p className="text-xs text-muted mt-1">{selectedAlert.message}</p>
+                  )}
+                  <p className="text-[11px] text-muted mt-1">
+                    Alert Timestamp: {formatTimestamp(selectedAlert.alert_timestamp)} (DB #
+                    {selectedAlert.internal_id ?? 'N/A'})
+                  </p>
+                </div>
+              </div>
+
+              {/* Pipeline Provenance Card */}
+              <div className="p-4 rounded-md bg-subtle border border-border space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-muted uppercase tracking-wider">
+                    PIPELINE PROVENANCE (POSTGRESQL RELATIONAL CHAIN)
+                  </span>
+                  {selectedAlert.batch_id && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate('/detection-results', {
+                          state: { batchId: selectedAlert.batch_id },
+                        })
+                      }
+                      className="text-primary hover:text-primary-hover font-bold flex items-center gap-1"
+                    >
+                      <span>View Result {String(selectedAlert.result_id).slice(0, 8)}…</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <span className="text-muted block text-[11px]">Associated Detection Rule:</span>
+                    <span className="text-secondary font-bold">
+                      {selectedAlert.rule_name || 'Not available'}
+                      {selectedAlert.rule_id ? ` (Rule #${selectedAlert.rule_id})` : ''}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-muted block text-[11px]">Detection Algorithm / Engine:</span>
+                    <span className="text-secondary font-bold">
+                      {detEvidence?.algorithm
+                        ? `E2 (${detEvidence.algorithm})`
+                        : 'E2 Suspicious Pattern Detection Engine'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-muted block text-[11px]">Detection Result UUID:</span>
+                    <span className="text-secondary font-mono font-bold break-all">
+                      {selectedAlert.result_id || 'Not available'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-muted block text-[11px]">Traffic Log UUID:</span>
+                    <span className="text-secondary font-mono font-bold break-all">
+                      {selectedAlert.log_id || 'Not available'}
+                    </span>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <span className="text-muted block text-[11px]">Uploaded Capture Batch:</span>
+                    <span className="text-secondary font-mono font-bold break-all">
+                      {selectedAlert.batch_file_name
+                        ? `${selectedAlert.batch_file_name} (${selectedAlert.batch_file_format || 'unknown'}) — ${selectedAlert.batch_id || 'Not available'}`
+                        : selectedAlert.batch_id || 'Not available'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Technical Threat Evidence */}
+              <div className="p-5 rounded-md bg-white border border-border space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-muted uppercase tracking-wider">
+                    TECHNICAL THREAT EVIDENCE
+                  </span>
+                  <span className="px-2.5 py-1 rounded-full bg-subtle text-secondary border border-border text-xs font-bold font-mono">
+                    {selectedAlert.protocol || 'Not available'}
                   </span>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => handleUpdateStatus(selectedAlert.alert_id, 'INVESTIGATING')}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-primary hover:bg-primary-hover text-white font-bold text-xs transition"
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>Investigating</span>
-                  </button>
-                  <button
-                    onClick={() => handleUpdateStatus(selectedAlert.alert_id, 'ESCALATED')}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-tertiary hover:bg-tertiary-hover text-white font-bold text-xs transition"
-                  >
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    <span>Escalate</span>
-                  </button>
-                  <button
-                    onClick={() => handleUpdateStatus(selectedAlert.alert_id, 'RESOLVED')}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-subtle border border-border text-secondary font-bold text-xs transition"
-                  >
-                    <span>False Pos.</span>
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <h2 className="text-xl font-extrabold text-secondary tracking-tight">
-                  {selectedAlert.name} Attempt
-                </h2>
-              </div>
-            </div>
-
-            {/* Pipeline Provenance Card */}
-            <div className="p-4 rounded-md bg-subtle border border-border space-y-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-muted uppercase tracking-wider">PIPELINE PROVENANCE</span>
-                <span className="text-primary hover:text-primary-hover font-bold cursor-pointer flex items-center gap-1">
-                  <span>View Result {selectedAlert.result_id}</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div>
-                  <span className="text-muted block text-[11px]">Associated Rule:</span>
-                  <span className="text-secondary font-bold">{selectedAlert.rule_full}</span>
-                </div>
-                <div>
-                  <span className="text-muted block text-[11px]">Detection Engine:</span>
-                  <span className="text-secondary font-bold">E2 Threshold &amp; Sequence Evaluator</span>
-                </div>
-              </div>
-
-              {/* Execution Chain */}
-              <div className="pt-3 border-t border-border text-xs">
-                <span className="text-muted block mb-1.5 text-[11px] uppercase tracking-wider">Execution Chain Pipeline:</span>
-                <div className="flex items-center gap-2">
-                  <span className="px-2.5 py-1 rounded-md bg-white border border-border text-secondary font-bold text-[11px]">E1:SCAPY</span>
-                  <span className="text-muted">&rarr;</span>
-                  <span className="px-2.5 py-1 rounded-md bg-white border border-border text-secondary font-bold text-[11px]">E2:EVAL</span>
-                  <span className="text-muted">&rarr;</span>
-                  <span className="px-2.5 py-1 rounded-md bg-primary text-white font-bold text-[11px]">E4:ALERT</span>
-                  <span className="text-muted">&rarr;</span>
-                  <span className="px-2.5 py-1 rounded-md bg-white border border-border text-secondary font-bold text-[11px]">E3:STORE</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Technical Threat Evidence */}
-            <div className="p-5 rounded-md bg-white border border-border space-y-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-muted uppercase tracking-wider">
-                  TECHNICAL THREAT EVIDENCE
-                </span>
-                <span className="px-2.5 py-1 rounded-full bg-error/10 text-error border border-error/20 text-xs font-bold">
-                  THRESHOLD BREACH
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                <div className="p-3 rounded-md bg-subtle border border-border">
-                  <span className="text-[11px] text-muted uppercase tracking-wider block">SOURCE MAC (ROGUE CLIENT)</span>
-                  <span className="text-secondary font-extrabold font-mono text-sm block mt-1">{selectedAlert.src_mac}</span>
-                  <span className="text-xs text-muted">Vendor: {selectedAlert.src_vendor}</span>
-                </div>
-
-                <div className="p-3 rounded-md bg-subtle border border-border">
-                  <span className="text-[11px] text-muted uppercase tracking-wider block">TARGET AP BSSID</span>
-                  <span className="text-secondary font-extrabold font-mono text-sm block mt-1">{selectedAlert.target_bssid}</span>
-                  <span className="text-xs text-muted">{selectedAlert.target_ap}</span>
-                </div>
-
-                <div className="p-3 rounded-md bg-subtle border border-border">
-                  <span className="text-[11px] text-muted uppercase tracking-wider block">SSID / RADIO CHANNEL</span>
-                  <span className="text-secondary font-bold block mt-1">{selectedAlert.ssid}</span>
-                  <span className="text-xs text-muted">{selectedAlert.channel}</span>
-                </div>
-
-                <div className="p-3 rounded-md bg-subtle border border-border">
-                  <span className="text-[11px] text-muted uppercase tracking-wider block">802.11 FRAME TYPE</span>
-                  <span className="text-secondary font-bold block mt-1 truncate">{selectedAlert.frame_type}</span>
-                </div>
-              </div>
-
-              {/* Observed Frequency Rate Warning Box */}
-              <div className="p-3.5 rounded-md bg-error/5 border border-error/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <div className="text-error font-bold">
-                  Observed Frequency Rate: <span className="font-extrabold">{selectedAlert.observed_rate}</span>
-                </div>
-                <div className="text-muted text-[11px]">
-                  {selectedAlert.trigger_policy}
-                </div>
-              </div>
-            </div>
-
-            {/* Raw Traffic Log & Packet Hex (Dark Terminal Container) */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-muted font-bold uppercase tracking-wider">RAW TRAFFIC LOG &amp; PACKET HEX</span>
-                <span className="text-primary font-bold font-mono">
-                  {selectedAlert.log_id}
-                </span>
-              </div>
-              <div className="p-4 rounded-md bg-[#0F172A] text-emerald-400 font-mono text-xs overflow-x-auto border border-border">
-                <div className="text-slate-500 mb-1.5">### [ Scapy Dissected 802.11 / EAPoL Frame #1084 ] ###</div>
-                <pre className="text-slate-300 whitespace-pre leading-relaxed">{selectedAlert.hex_dump}</pre>
-                <div className="text-primary mt-2.5 font-bold">
-                  // ANOMALY: Nonce replay index zeroed; rapid repeated pairwise key derivation detected
-                </div>
-              </div>
-            </div>
-
-            {/* Incident Triage History Timeline */}
-            <div className="space-y-3 pt-3 border-t border-border">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-muted font-bold uppercase tracking-wider">INCIDENT TRIAGE HISTORY</span>
-                <span className="text-muted font-medium">{triageHistory.length} Events</span>
-              </div>
-
-              <div className="space-y-3 pl-2 border-l-2 border-border text-xs">
-                {triageHistory.map((item, idx) => (
-                  <div key={idx} className="relative pl-4 space-y-1">
-                    <span className={`w-2.5 h-2.5 rounded-full ${item.color} absolute -left-[19px] top-1 border-2 border-white`} />
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-secondary">{item.title}</span>
-                      <span className="text-xs text-muted">{item.time}</span>
-                    </div>
-                    <p className="text-xs text-muted">{item.desc}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                  <div className="p-3 rounded-md bg-subtle border border-border">
+                    <span className="text-[11px] text-muted uppercase tracking-wider block">
+                      SOURCE ADDRESS / MAC
+                    </span>
+                    <span className="text-secondary font-extrabold font-mono text-sm block mt-1">
+                      {selectedAlert.source_address || 'Not available'}
+                    </span>
+                    <span className="text-xs text-muted font-mono block mt-0.5">
+                      MAC: {selectedAlert.source_mac || 'Not available'}
+                    </span>
                   </div>
-                ))}
+
+                  <div className="p-3 rounded-md bg-subtle border border-border">
+                    <span className="text-[11px] text-muted uppercase tracking-wider block">
+                      DESTINATION ADDRESS / MAC
+                    </span>
+                    <span className="text-secondary font-extrabold font-mono text-sm block mt-1">
+                      {selectedAlert.destination_address || 'Not available'}
+                    </span>
+                    <span className="text-xs text-muted font-mono block mt-0.5">
+                      MAC: {selectedAlert.destination_mac || 'Not available'}
+                    </span>
+                  </div>
+
+                  <div className="p-3 rounded-md bg-subtle border border-border">
+                    <span className="text-[11px] text-muted uppercase tracking-wider block">
+                      WIRELESS SSID / BSSID / CHANNEL
+                    </span>
+                    <span className="text-secondary font-bold block mt-1">
+                      {wirelessMeta?.ssid || 'Not available'}
+                    </span>
+                    <span className="text-xs text-muted font-mono block mt-0.5">
+                      BSSID: {wirelessMeta?.bssid || 'Not available'} | Ch:{' '}
+                      {wirelessMeta?.channel ?? 'N/A'}
+                    </span>
+                  </div>
+
+                  <div className="p-3 rounded-md bg-subtle border border-border">
+                    <span className="text-[11px] text-muted uppercase tracking-wider block">
+                      802.11 FRAME TYPE / SUBTYPE
+                    </span>
+                    <span className="text-secondary font-bold block mt-1">
+                      {wirelessMeta?.frame_type || wirelessMeta?.frame_subtype
+                        ? `${wirelessMeta?.frame_type || 'Unknown'} (${wirelessMeta?.frame_subtype || 'N/A'})`
+                        : 'Not available'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-md bg-error/5 border border-error/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="text-error font-bold font-mono">
+                    Observed: {selectedAlert.observed_value ?? 'Not available'} | Threshold:{' '}
+                    {selectedAlert.threshold_value ?? 'Not available'}
+                  </div>
+                  <div className="text-muted text-[11px]">
+                    {detEvidence?.description || detEvidence?.reason || 'No threshold description stored'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Stored Evidence & Traffic Log Details (JSON) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-muted font-bold uppercase tracking-wider">
+                    STORED E2 DETECTION EVIDENCE &amp; LOG TELEMETRY
+                  </span>
+                  <span className="text-primary font-bold font-mono">
+                    Log: {selectedAlert.log_id || 'Not available'}
+                  </span>
+                </div>
+                <div className="p-4 rounded-md bg-[#0F172A] text-emerald-400 font-mono text-xs overflow-x-auto border border-border max-h-64">
+                  <pre className="text-slate-300 whitespace-pre-wrap leading-relaxed">
+                    {JSON.stringify(
+                      {
+                        detection_evidence: detEvidence,
+                        traffic_log_details: selectedAlert.raw_log_details || null,
+                      },
+                      null,
+                      2
+                    )}
+                  </pre>
+                </div>
               </div>
             </div>
-
-            {/* Add Forensic Note / IoC Input Box */}
-            <form onSubmit={handlePostNote} className="pt-3 flex gap-3">
-              <input
-                type="text"
-                value={newNote}
-                onChange={(e) => setNewNote(e.target.value)}
-                placeholder="Add forensic note or IoC reference..."
-                className="flex-1 px-4 py-2 bg-white border border-border rounded-md text-xs text-secondary placeholder-muted focus:outline-none focus:border-primary"
-              />
-              <button
-                type="submit"
-                className="px-5 py-2 rounded-md bg-secondary hover:bg-muted text-white font-bold text-xs transition"
-              >
-                Post Note
-              </button>
-            </form>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

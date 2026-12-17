@@ -1,20 +1,17 @@
 /**
- * Detection Results and Predefined Rules Service.
+ * Detection Results and Detection Rules Service.
  *
- * Fetches real E2 detection results and E4 alert metadata directly from PostgreSQL
- * via /api/detection endpoints without falling back to seed or mock arrays.
+ * Fetches real E2 detection results and configured detection rules directly
+ * from PostgreSQL via /api/detection endpoints without seed or mock fallbacks.
  */
-import { apiRequest, SEED_RULES } from './api';
+import { apiRequest } from './api';
 
 function normalizeRule(r) {
+  const enabled = r.is_enabled !== undefined ? Boolean(r.is_enabled) : Boolean(r.is_active);
   return {
     ...r,
-    is_active: r.is_active !== undefined ? r.is_active : (r.is_enabled !== undefined ? r.is_enabled : true),
-    rule_condition: r.rule_condition || {
-      condition: r.detection_condition,
-      threshold: r.threshold_value,
-      window_sec: r.time_window_seconds,
-    },
+    is_enabled: enabled,
+    is_active: enabled,
     description: r.description || r.suspicious_activity || '',
   };
 }
@@ -40,8 +37,6 @@ function normalizeResult(res) {
     evidence_data: evidence,
   };
 }
-
-let memoryRules = SEED_RULES.map(normalizeRule);
 
 export const detectionService = {
   /**
@@ -87,32 +82,80 @@ export const detectionService = {
   },
 
   /**
-   * Fetches predefined detection rules.
+   * Fetches all configured detection rules directly from PostgreSQL.
    */
-  async getRules() {
-    const live = await apiRequest('/api/detection/rules');
-    if (live && Array.isArray(live)) {
-      return live.map(normalizeRule);
+  async getRules(params = {}) {
+    const queryParams = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        queryParams.set(k, String(v));
+      }
+    });
+    const qs = queryParams.toString();
+    const live = await apiRequest(`/api/detection/rules${qs ? `?${qs}` : ''}`, {
+      requireLive: true,
+    });
+    if (!Array.isArray(live)) {
+      throw new Error('Backend returned an invalid detection rules list.');
     }
-    return [...memoryRules];
+    return live.map(normalizeRule);
   },
 
   /**
-   * Toggles a rule's enabled/active state.
+   * Fetches paginated, filtered, sorted detection rules plus DB counts.
+   */
+  async getRulesSummary(params = {}) {
+    const queryParams = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        queryParams.set(k, String(v));
+      }
+    });
+    const qs = queryParams.toString();
+    const live = await apiRequest(`/api/detection/rules/summary${qs ? `?${qs}` : ''}`, {
+      requireLive: true,
+    });
+    if (!live || !Array.isArray(live.items)) {
+      throw new Error('Backend returned an invalid detection rules summary response.');
+    }
+    return {
+      total: Number(live.total ?? live.items.length),
+      total_rules: Number(live.total_rules ?? live.items.length),
+      enabled_count: Number(live.enabled_count ?? 0),
+      disabled_count: Number(live.disabled_count ?? 0),
+      severity_counts: live.severity_counts || { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 },
+      page: Number(live.page ?? 1),
+      limit: Number(live.limit ?? 25),
+      total_pages: Number(live.total_pages ?? 1),
+      items: live.items.map(normalizeRule),
+    };
+  },
+
+  /**
+   * Fetches single detection rule details from PostgreSQL.
+   */
+  async getRuleById(ruleId) {
+    if (!ruleId) return null;
+    const live = await apiRequest(`/api/detection/rules/${encodeURIComponent(ruleId)}`, {
+      requireLive: true,
+    });
+    return live ? normalizeRule(live) : null;
+  },
+
+  /**
+   * Toggles a rule's enabled/disabled state in PostgreSQL (Admin only).
    */
   async toggleRule(ruleId) {
-    const live = await apiRequest(`/api/detection/rules/${ruleId}/toggle`, {
+    if (!ruleId) throw new Error('Rule ID is required.');
+    const live = await apiRequest(`/api/detection/rules/${encodeURIComponent(ruleId)}/toggle`, {
       method: 'POST',
+      requireLive: true,
     });
-    if (live) return normalizeRule(live);
-
-    memoryRules = memoryRules.map((r) =>
-      r.rule_id === ruleId ? { ...r, is_active: !r.is_active } : r
-    );
-    return memoryRules.find((r) => r.rule_id === ruleId);
+    if (!live) {
+      throw new Error('Backend did not confirm rule status update.');
+    }
+    return normalizeRule(live);
   },
 
-  resetState() {
-    memoryRules = SEED_RULES.map(normalizeRule);
-  },
+  resetState() {},
 };

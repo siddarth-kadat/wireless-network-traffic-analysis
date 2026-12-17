@@ -98,7 +98,7 @@ export default function EngineStatus() {
       color: 'bg-muted text-white',
       badgeColor: 'bg-muted/10 text-muted border-muted/20',
       status: 'OPERATIONAL',
-      recordsProcessed: `${systemMetrics?.database_type || 'SQLite'} Normalized Sync`,
+      recordsProcessed: `${systemMetrics?.database_type || 'E3'} Normalized Sync`,
     },
     {
       id: 'E4',
@@ -171,7 +171,9 @@ export default function EngineStatus() {
           <div>
             <span className="text-xs text-muted font-bold block uppercase tracking-wider">Database Storage</span>
             <span className="text-lg font-extrabold text-secondary block mt-0.5">
-              {systemMetrics?.database_type || 'SQLite'} (WAL Mode)
+              {systemMetrics?.database_type
+                ? `${systemMetrics.database_type}${systemMetrics.database_mode ? ` (${systemMetrics.database_mode})` : ''}`
+                : 'Database Unavailable'}
             </span>
           </div>
           <Database className="w-6 h-6 text-muted" />

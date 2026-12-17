@@ -30,7 +30,7 @@ import { alertService } from '../services/alertService';
 import { logService } from '../services/logService';
 import { batchService } from '../services/batchService';
 import { detectionService } from '../services/detectionService';
-import { getBackendStatus } from '../services/api';
+import { apiRequest, getBackendStatus } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 
 export default function Dashboard() {
@@ -44,6 +44,7 @@ export default function Dashboard() {
   const [logs, setLogs] = useState([]);
   const [detectionResults, setDetectionResults] = useState([]);
   const [latestPerformance, setLatestPerformance] = useState(null);
+  const [systemMetrics, setSystemMetrics] = useState(null);
   const [lastUpdated, setLastUpdated] = useState(new Date());
 
   const isLive = getBackendStatus();
@@ -51,13 +52,14 @@ export default function Dashboard() {
   const loadDashboardData = async () => {
     setLoading(true);
     try {
-      const [fetchedAlerts, fetchedBatches, fetchedRules, fetchedLogs, fetchedResults, fetchedPerf] = await Promise.all([
+      const [fetchedAlerts, fetchedBatches, fetchedRules, fetchedLogs, fetchedResults, fetchedPerf, fetchedMetrics] = await Promise.all([
         alertService.getAlerts(),
         batchService.getBatches(),
         detectionService.getRules(),
         logService.getTrafficLogs(),
         detectionService.getDetectionResults(),
         batchService.getLatestPerformance().catch(() => null),
+        apiRequest('/api/admin/metrics').catch(() => null),
       ]);
 
       setAlerts(Array.isArray(fetchedAlerts) ? fetchedAlerts : fetchedAlerts?.items || []);
@@ -66,6 +68,7 @@ export default function Dashboard() {
       setLogs(Array.isArray(fetchedLogs) ? fetchedLogs : fetchedLogs?.items || []);
       setDetectionResults(Array.isArray(fetchedResults) ? fetchedResults : fetchedResults?.items || []);
       setLatestPerformance(fetchedPerf && fetchedPerf.available ? fetchedPerf : null);
+      setSystemMetrics(fetchedMetrics || null);
       setLastUpdated(new Date());
     } catch (err) {
       console.error('Failed to load SOC dashboard metrics:', err);
@@ -203,7 +206,9 @@ export default function Dashboard() {
                 Log and Alert Storage
               </span>
               <span className="text-muted text-[11px] block leading-tight">
-                SQLite WAL Storage
+                {systemMetrics?.database_type
+                  ? `${systemMetrics.database_type} (${systemMetrics.database_mode || 'E3'})`
+                  : 'E3 Relational Storage'}
               </span>
             </div>
           </div>

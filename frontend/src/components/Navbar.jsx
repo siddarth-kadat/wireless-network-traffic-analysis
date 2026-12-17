@@ -24,7 +24,7 @@ export default function Navbar({
   const isLive = getBackendStatus();
 
   return (
-    <header className="sticky top-0 z-30 h-16 bg-white border-b border-border px-4 md:px-6 flex items-center justify-between gap-4 select-none">
+    <header className="sticky top-0 z-30 h-16 bg-white border-b border-border px-4 md:px-6 flex items-center justify-between gap-4 select-none print:hidden">
       {/* Left: Sidebar Toggle, Brand Icon & Telemetry Pill */}
       <div className="flex items-center gap-3">
         {/* Mobile Hamburger Button */}

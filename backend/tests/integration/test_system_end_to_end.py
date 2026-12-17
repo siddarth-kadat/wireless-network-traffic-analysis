@@ -303,7 +303,7 @@ def test_8_frontend_api_contract_compatibility():
     assert "items" in logs
 
     # Rules schema
-    r_res = client.get("/api/detection/rules")
+    r_res = client.get("/api/detection/rules", headers=headers)
     assert r_res.status_code == 200
     rules = r_res.json()
     assert len(rules) >= 6
