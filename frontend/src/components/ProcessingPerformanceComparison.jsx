@@ -206,7 +206,9 @@ export default function ProcessingPerformanceComparison({ data, batchId }) {
               Processing Performance Comparison
             </h3>
             <p className="text-xs text-muted">
-              Isolated E1 record normalization benchmark on identical preloaded packet records (Batch:{' '}
+              {data.workload_description ||
+                'Isolated E1 record normalization benchmark on identical preloaded packet records'}{' '}
+              (Batch:{' '}
               <span className="font-mono font-bold text-secondary">
                 {data.batch_id || batchId}
               </span>

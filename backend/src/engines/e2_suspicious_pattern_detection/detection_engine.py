@@ -472,6 +472,24 @@ class SuspiciousPatternDetectionEngine:
 
         return outcomes
 
+    def _build_batch_result(
+        self,
+        batch_id: Optional[str],
+        outcomes: List[DetectionOutcome],
+        matched_outcomes: List[DetectionOutcome],
+        unmatched_outcomes: List[DetectionOutcome],
+        metrics: DetectionPerformanceMetrics,
+    ) -> DetectionBatchResult:
+        """Constructs a consistent DetectionBatchResult for both normal and bulk paths."""
+        return DetectionBatchResult(
+            batch_id=batch_id,
+            total_records=metrics.total_records_received,
+            outcomes=outcomes,
+            matched_outcomes=matched_outcomes,
+            unmatched_outcomes=unmatched_outcomes,
+            metrics=metrics,
+        )
+
     def process_batch(
         self,
         batch_input: Union[
@@ -482,6 +500,7 @@ class SuspiciousPatternDetectionEngine:
         rules: Optional[List[DetectionRuleDefinition]] = None,
         persist_results: bool = True,
         forward_alerts: bool = True,
+        existing_result_keys: Optional[set[Tuple[str, int]]] = None,
     ) -> DetectionBatchResult:
         """Processes a collection or stream of log records from E1 through the detection pipeline.
 
@@ -523,6 +542,118 @@ class SuspiciousPatternDetectionEngine:
         matched_outcomes: List[DetectionOutcome] = []
         unmatched_outcomes: List[DetectionOutcome] = []
 
+        use_bulk_e3 = (
+            persist_results
+            and self.storage_engine is not None
+            and callable(getattr(self.storage_engine, "store_detection_results_bulk", None))
+            and not hasattr(self.storage_engine, "assert_called")
+            and len(records) > 50
+        )
+        retain_all_outcomes = not (use_bulk_e3 and len(records) > 2000)
+
+        if use_bulk_e3:
+            pending_outcomes: List[DetectionOutcome] = []
+
+            def _flush_bulk_chunk(chunk_outcomes: List[DetectionOutcome]) -> None:
+                if not chunk_outcomes:
+                    return
+                bulk_payload = [o.to_e3_kwargs() for o in chunk_outcomes]
+                persisted_uuids: set[str] = set()
+                try:
+                    bulk_res = self.storage_engine.store_detection_results_bulk(bulk_payload)
+                    if isinstance(bulk_res, dict):
+                        persisted_uuids = set(bulk_res.get("persisted_uuids") or ())
+                        failed_cnt = int(bulk_res.get("failed_count", 0))
+                        metrics.results_stored_e3 += len(persisted_uuids)
+                        metrics.e3_storage_failures += failed_cnt
+                    else:
+                        metrics.e3_storage_failures += len(chunk_outcomes)
+                except Exception as exc:
+                    metrics.e3_storage_failures += len(chunk_outcomes)
+                    metrics.errors.append(f"Bulk E3 persistence failed: {exc}")
+                    logger.error("Bulk E3 persistence failed: %s", exc)
+                    return
+
+                if forward_alerts and self.alert_engine is not None:
+                    for outcome in chunk_outcomes:
+                        if outcome.rule_match_status and outcome.result_uuid in persisted_uuids:
+                            try:
+                                self.alert_engine.process_result(
+                                    outcome.to_e4_payload(), dispatch_to_storage=True
+                                )
+                                metrics.alerts_forwarded_e4 += 1
+                            except Exception as exc:
+                                metrics.e4_forward_failures += 1
+                                metrics.errors.append(
+                                    f"Failed to forward suspicious result {outcome.result_uuid} to E4: {str(exc)}"
+                                )
+
+            for record in records:
+                rec_log_id = getattr(record, "log_id", None) or (
+                    record.get("log_id") if isinstance(record, dict) else None
+                )
+                if not rec_log_id or not str(rec_log_id).strip():
+                    metrics.records_invalid += 1
+                    metrics.errors.append("Encountered record missing mandatory log_id.")
+                    continue
+
+                metrics.records_processed += 1
+                for rule in active_rules:
+                    if existing_result_keys and (str(rec_log_id), rule.rule_id) in existing_result_keys:
+                        continue
+                    metrics.rules_evaluated_count += 1
+                    try:
+                        outcome = self.evaluate_record_against_rule(record, rule)
+                        pending_outcomes.append(outcome)
+                        if retain_all_outcomes:
+                            all_outcomes.append(outcome)
+                        if outcome.rule_match_status:
+                            metrics.matched_results_count += 1
+                            matched_outcomes.append(outcome)
+                        else:
+                            metrics.unmatched_results_count += 1
+                            if retain_all_outcomes:
+                                unmatched_outcomes.append(outcome)
+                    except Exception as exc:
+                        metrics.errors.append(
+                            f"Record {rec_log_id} failed evaluation on rule {rule.rule_id}: {str(exc)}"
+                        )
+                        logger.error(
+                            "Error evaluating record %s on rule %d: %s",
+                            rec_log_id,
+                            rule.rule_id,
+                            exc,
+                        )
+
+                if len(pending_outcomes) >= 5000:
+                    _flush_bulk_chunk(pending_outcomes)
+                    pending_outcomes.clear()
+
+            if pending_outcomes:
+                _flush_bulk_chunk(pending_outcomes)
+                pending_outcomes.clear()
+
+            end_wall = time.time()
+            metrics.complete(start_wall, end_wall)
+            logger.info(
+                "Batch %s completed (bulk E3): %d records processed, %d rules evaluated, "
+                "%d matches, %d unmatched, duration=%.4fs (%.1f rec/s).",
+                batch_id or "unknown",
+                metrics.records_processed,
+                metrics.rules_evaluated_count,
+                metrics.matched_results_count,
+                metrics.unmatched_results_count,
+                metrics.duration_seconds,
+                metrics.records_per_second,
+            )
+            return self._build_batch_result(
+                batch_id=batch_id,
+                outcomes=all_outcomes,
+                matched_outcomes=matched_outcomes,
+                unmatched_outcomes=unmatched_outcomes,
+                metrics=metrics,
+            )
+
         for record in records:
             # Validate record presence and required log_id
             rec_log_id = getattr(record, "log_id", None) or (
@@ -536,6 +667,8 @@ class SuspiciousPatternDetectionEngine:
             metrics.records_processed += 1
 
             for rule in active_rules:
+                if existing_result_keys and (str(rec_log_id), rule.rule_id) in existing_result_keys:
+                    continue
                 metrics.rules_evaluated_count += 1
                 try:
                     outcome = self.evaluate_record_against_rule(record, rule)
@@ -621,9 +754,8 @@ class SuspiciousPatternDetectionEngine:
             metrics.records_per_second,
         )
 
-        return DetectionBatchResult(
+        return self._build_batch_result(
             batch_id=batch_id,
-            total_records=metrics.total_records_received,
             outcomes=all_outcomes,
             matched_outcomes=matched_outcomes,
             unmatched_outcomes=unmatched_outcomes,

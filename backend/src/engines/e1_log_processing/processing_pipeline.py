@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from ...common.constants import ProcessingStatus, ValidationStatus
 from ...common.logger import get_logger
 from .concurrent_processor import ConcurrentProcessor
-from .csv_parser import CsvParser
+from .csv_parser import CsvBenchmarkInput, CsvParseOutcome, CsvParser
 from .log_ingestion import IngestedFileMetadata, LogIngestion
 from .log_parser import ParsedPacket, PcapParser
 from .log_processor import (
@@ -265,26 +265,184 @@ class E1ProcessingPipeline:
             chunks_processed=len(indexed_chunks),
         )
 
+    def process_csv_sequential(
+        self,
+        csv_input: CsvBenchmarkInput,
+        batch_id: str,
+    ) -> Tuple[CsvParseOutcome, PacketBatchProcessingResult]:
+        """Processes preloaded CSV rows sequentially on a single thread."""
+        if not csv_input.raw_rows or csv_input.header_result is None:
+            start_time = time.perf_counter()
+            end_time = time.perf_counter()
+            empty_outcome = CsvParseOutcome(
+                is_valid_file=False,
+                validation_status=csv_input.validation_status,
+                file_errors=list(csv_input.file_errors),
+                warnings=list(csv_input.warnings),
+                mapped_columns=dict(csv_input.mapped_columns),
+            )
+            return empty_outcome, PacketBatchProcessingResult(
+                records=[],
+                errors=[],
+                counters=ProcessingCounters(),
+                start_time=start_time,
+                end_time=end_time,
+                execution_time_seconds=max(end_time - start_time, 0.0),
+                worker_threads_used=0,
+                configured_workers=1,
+                mode="sequential",
+                chunks_processed=0,
+            )
+
+        hdr_res = csv_input.header_result
+        expected_col_count = csv_input.expected_col_count
+        capture_start_dt = csv_input.capture_start_dt
+
+        start_time = time.perf_counter()
+        row_results = [
+            self.csv_parser.normalize_csv_row(
+                csv_line_num=csv_line_num,
+                data_row_idx=data_row_idx,
+                raw_row=raw_row,
+                hdr_res=hdr_res,
+                batch_id=batch_id,
+                expected_col_count=expected_col_count,
+                capture_start_dt=capture_start_dt,
+            )
+            for csv_line_num, data_row_idx, raw_row in csv_input.raw_rows
+        ]
+        outcome = self.csv_parser.aggregate_row_results(
+            csv_input=csv_input,
+            batch_id=batch_id,
+            row_results=row_results,
+        )
+        end_time = time.perf_counter()
+        elapsed = max(end_time - start_time, 1e-9)
+
+        return outcome, PacketBatchProcessingResult(
+            records=outcome.records,
+            errors=outcome.errors,
+            counters=outcome.counters,
+            start_time=start_time,
+            end_time=end_time,
+            execution_time_seconds=elapsed,
+            worker_threads_used=1,
+            configured_workers=1,
+            mode="sequential",
+            chunks_processed=1,
+        )
+
+    def process_csv_concurrent(
+        self,
+        csv_input: CsvBenchmarkInput,
+        batch_id: str,
+        concurrent_processor: Optional[ConcurrentProcessor] = None,
+    ) -> Tuple[CsvParseOutcome, PacketBatchProcessingResult]:
+        """Processes preloaded CSV rows using E1 ConcurrentProcessor worker threads."""
+        cp = concurrent_processor or self.concurrent_processor
+        if not csv_input.raw_rows or csv_input.header_result is None:
+            start_time = time.perf_counter()
+            end_time = time.perf_counter()
+            empty_outcome = CsvParseOutcome(
+                is_valid_file=False,
+                validation_status=csv_input.validation_status,
+                file_errors=list(csv_input.file_errors),
+                warnings=list(csv_input.warnings),
+                mapped_columns=dict(csv_input.mapped_columns),
+            )
+            return empty_outcome, PacketBatchProcessingResult(
+                records=[],
+                errors=[],
+                counters=ProcessingCounters(),
+                start_time=start_time,
+                end_time=end_time,
+                execution_time_seconds=max(end_time - start_time, 0.0),
+                worker_threads_used=0,
+                configured_workers=cp.max_workers,
+                mode="concurrent",
+                chunks_processed=0,
+            )
+
+        hdr_res = csv_input.header_result
+        expected_col_count = csv_input.expected_col_count
+        capture_start_dt = csv_input.capture_start_dt
+        agg_lock = threading.Lock()
+        results_by_chunk: Dict[int, List[Any]] = {}
+        worker_thread_ids: Set[int] = set()
+
+        def _process_csv_chunk(indexed_chunk: Tuple[int, List[Tuple[int, int, List[str]]]]) -> int:
+            chunk_idx, chunk_rows = indexed_chunk
+            tid = threading.get_ident()
+            chunk_res = [
+                self.csv_parser.normalize_csv_row(
+                    csv_line_num=csv_line_num,
+                    data_row_idx=data_row_idx,
+                    raw_row=raw_row,
+                    hdr_res=hdr_res,
+                    batch_id=batch_id,
+                    expected_col_count=expected_col_count,
+                    capture_start_dt=capture_start_dt,
+                )
+                for csv_line_num, data_row_idx, raw_row in chunk_rows
+            ]
+            with agg_lock:
+                worker_thread_ids.add(tid)
+                results_by_chunk[chunk_idx] = chunk_res
+            return chunk_idx
+
+        start_time = time.perf_counter()
+        effective_chunk_size = cp.calculate_chunk_size(len(csv_input.raw_rows))
+        indexed_chunks = list(
+            enumerate(cp.chunk_stream(csv_input.raw_rows, chunk_size=effective_chunk_size))
+        )
+
+        cp.process_items_concurrently(
+            items=indexed_chunks,
+            task_fn=_process_csv_chunk,
+            task_description="CSV row chunks",
+        )
+
+        merged_row_results: List[Any] = []
+        for chunk_idx in range(len(indexed_chunks)):
+            merged_row_results.extend(results_by_chunk[chunk_idx])
+
+        outcome = self.csv_parser.aggregate_row_results(
+            csv_input=csv_input,
+            batch_id=batch_id,
+            row_results=merged_row_results,
+        )
+        end_time = time.perf_counter()
+        elapsed = max(end_time - start_time, 1e-9)
+        workers_used = max(1, len(worker_thread_ids))
+
+        return outcome, PacketBatchProcessingResult(
+            records=outcome.records,
+            errors=outcome.errors,
+            counters=outcome.counters,
+            start_time=start_time,
+            end_time=end_time,
+            execution_time_seconds=elapsed,
+            worker_threads_used=workers_used,
+            configured_workers=cp.max_workers,
+            mode="concurrent",
+            chunks_processed=len(indexed_chunks),
+        )
+
     def process_file(
         self,
         file_path: Union[str, Path],
         batch_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        column_mapping: Optional[Dict[str, str]] = None,
+        capture_start_time: Optional[str] = None,
     ) -> Tuple[E1DetectionOutput, E1StorageOutput]:
-        """Runs the complete E1 pipeline on a single PCAP file.
-
-        Args:
-            file_path: Path to the target PCAP/PCAPNG file.
-            batch_id: Optional batch identifier.
-            user_id: Optional submitting user identifier for batch attribution.
-
-        Returns:
-            Tuple of (E1DetectionOutput for E2, E1StorageOutput for E3).
-        """
+        """Runs the complete E1 pipeline on a single PCAP or CSV file."""
         detection_output, storage_output, _, _ = self.process_file_with_packets(
             file_path=file_path,
             batch_id=batch_id,
             user_id=user_id,
+            column_mapping=column_mapping,
+            capture_start_time=capture_start_time,
         )
         return detection_output, storage_output
 
@@ -293,15 +451,41 @@ class E1ProcessingPipeline:
         file_path: Union[str, Path],
         batch_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        column_mapping: Optional[Dict[str, str]] = None,
+        capture_start_time: Optional[str] = None,
     ) -> Tuple[
         E1DetectionOutput,
         E1StorageOutput,
         List[ParsedPacket],
         Optional[PacketBatchProcessingResult],
     ]:
-        """Runs the complete E1 pipeline and also returns preloaded ParsedPackets.
+        """Runs the complete E1 pipeline and returns preloaded ParsedPackets."""
+        det_out, stor_out, parsed_packets, _, batch_proc_result = self.process_file_with_benchmark_inputs(
+            file_path=file_path,
+            batch_id=batch_id,
+            user_id=user_id,
+            column_mapping=column_mapping,
+            capture_start_time=capture_start_time,
+        )
+        return det_out, stor_out, parsed_packets, batch_proc_result
 
-        Keeping parsed_packets in the return value (rather than on self) keeps
+    def process_file_with_benchmark_inputs(
+        self,
+        file_path: Union[str, Path],
+        batch_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        column_mapping: Optional[Dict[str, str]] = None,
+        capture_start_time: Optional[str] = None,
+    ) -> Tuple[
+        E1DetectionOutput,
+        E1StorageOutput,
+        List[ParsedPacket],
+        Optional[CsvBenchmarkInput],
+        Optional[PacketBatchProcessingResult],
+    ]:
+        """Runs the complete E1 pipeline and returns preloaded PCAP/CSV inputs for isolated benchmarking.
+
+        Keeping benchmark inputs in the return value (rather than on self) keeps
         the pipeline stateless and thread-safe across concurrent requests.
         """
         start_wall = time.time()
@@ -316,6 +500,7 @@ class E1ProcessingPipeline:
         processing_errors: List[ProcessingErrorRecord] = []
         processed_records: List[ProcessedRecord] = []
         parsed_packets: List[ParsedPacket] = []
+        csv_benchmark_input: Optional[CsvBenchmarkInput] = None
         batch_proc_result: Optional[PacketBatchProcessingResult] = None
         counters = ProcessingCounters()
         validation_status = ValidationStatus.INVALID
@@ -342,25 +527,45 @@ class E1ProcessingPipeline:
                 warnings,
                 user_id,
             )
-            return det_out, stor_out, [], None
+            return det_out, stor_out, [], None, None
 
+        csv_metadata: Dict[str, Any] = {}
         # Step 2-4: Branch between CSV ingestion/parsing vs PCAP/PCAPNG pipeline
         if metadata.file_format == "csv":
-            csv_outcome = self.csv_parser.process_file(
-                metadata.file_path, batch_id=assigned_batch_id
+            loaded_csv = self.csv_parser.load_csv_rows(
+                metadata.file_path,
+                column_mapping=column_mapping,
+                capture_start_time=capture_start_time,
             )
-            validation_status = csv_outcome.validation_status
-            errors.extend(csv_outcome.file_errors)
-            warnings.extend(csv_outcome.warnings)
-            processed_records = csv_outcome.records
-            processing_errors = csv_outcome.errors
-            counters = csv_outcome.counters
-
-            if not csv_outcome.is_valid_file and not processed_records:
-                # Preserve row-level errors in summary.errors for clear API reporting
-                for row_err in processing_errors[:20]:
-                    errors.append(row_err.error_message)
+            if not loaded_csv.is_valid_file or loaded_csv.header_result is None:
+                validation_status = loaded_csv.validation_status
+                errors.extend(loaded_csv.file_errors)
+                warnings.extend(loaded_csv.warnings)
                 logger.error("CSV '%s' failed validation: %s", file_name, errors)
+            else:
+                csv_outcome, batch_proc_result = self.process_csv_concurrent(
+                    csv_input=loaded_csv,
+                    batch_id=assigned_batch_id,
+                )
+                validation_status = csv_outcome.validation_status
+                errors.extend(csv_outcome.file_errors)
+                warnings.extend(csv_outcome.warnings)
+                processed_records = csv_outcome.records
+                processing_errors = csv_outcome.errors
+                counters = csv_outcome.counters
+                csv_metadata = {
+                    "mapped_columns": csv_outcome.mapped_columns,
+                    "protocol_sources": csv_outcome.protocol_sources,
+                    "timestamp_modes": csv_outcome.timestamp_modes,
+                }
+                if csv_outcome.is_valid_file and loaded_csv.raw_rows:
+                    csv_benchmark_input = loaded_csv
+
+                if not csv_outcome.is_valid_file and not processed_records:
+                    # Preserve row-level errors in summary.errors for clear API reporting
+                    for row_err in processing_errors[:20]:
+                        errors.append(row_err.error_message)
+                    logger.error("CSV '%s' failed validation: %s", file_name, errors)
         else:
             # Step 2: PCAP/PCAPNG Validation
             val_res = self.validator.validate(metadata)
@@ -382,7 +587,7 @@ class E1ProcessingPipeline:
                     warnings,
                     user_id,
                 )
-                return det_out, stor_out, [], None
+                return det_out, stor_out, [], None, None
 
             # Step 3 & 4: PCAP Parsing and Concurrent Processing
             try:
@@ -466,6 +671,8 @@ class E1ProcessingPipeline:
             "processed_records": proc_pkts,
             "failed_records": failed_pkts,
         }
+        if csv_metadata:
+            batch_meta.update(csv_metadata)
 
         traffic_logs = [r.to_dict() for r in processed_records]
         error_dicts = [e.to_dict() for e in processing_errors]
@@ -486,7 +693,7 @@ class E1ProcessingPipeline:
             duration,
         )
 
-        return detection_output, storage_output, parsed_packets, batch_proc_result
+        return detection_output, storage_output, parsed_packets, csv_benchmark_input, batch_proc_result
 
     def process_multiple_files(
         self,

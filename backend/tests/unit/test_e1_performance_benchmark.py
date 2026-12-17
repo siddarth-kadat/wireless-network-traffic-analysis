@@ -347,3 +347,68 @@ def test_large_dataset_10000_records_performance() -> None:
     assert report["multithreaded"]["worker_threads"] > 1
     assert report["sequential"]["execution_time_ms"] > 0
     assert report["multithreaded"]["execution_time_ms"] > 0
+
+
+def test_csv_sequential_vs_concurrent_equivalence_and_benchmark(temp_dir: Path) -> None:
+    """14. Benchmarks CSV row validation/normalization with sequential vs concurrent equivalence."""
+    from src.engines.e1_log_processing.performance_benchmark import verify_csv_output_equivalence
+
+    csv_path = temp_dir / "bench_csv.csv"
+    lines = ["frame.number,frame.time_relative,frame.len,ip.src,ip.dst,tcp.srcport,tcp.dstport"]
+    for i in range(1, 501):
+        lines.append(f"{i},{0.001 * i:.6f},64,10.0.0.{(i % 250) + 1},10.0.0.254,{40000 + i},443")
+    # Include one exact duplicate row and one invalid-IP row to verify deterministic matching
+    lines.append("1,0.001000,64,10.0.0.2,10.0.0.254,40001,443")
+    lines.append("502,0.502000,64,999.999.999.999,10.0.0.254,40502,443")
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    pipeline = E1ProcessingPipeline(max_workers=4)
+    csv_input = pipeline.csv_parser.load_csv_rows(csv_path)
+    assert csv_input.is_valid_file is True
+    assert len(csv_input.raw_rows) == 502
+
+    seq_outcome, seq_res = pipeline.process_csv_sequential(csv_input, batch_id="csv-seq-01")
+    mt_outcome, mt_res = pipeline.process_csv_concurrent(csv_input, batch_id="csv-seq-01")
+
+    assert seq_outcome.counters.processed_packets == mt_outcome.counters.processed_packets == 500
+    assert seq_outcome.counters.failed_packets == mt_outcome.counters.failed_packets == 2
+    assert seq_res.worker_threads_used == 1
+    assert mt_res.chunks_processed >= 4
+
+    eq = verify_csv_output_equivalence(seq_res, mt_res, expected_total=502)
+    assert eq.outputs_match is True
+    assert eq.no_duplicates is True
+    assert eq.no_missing_records is True
+    assert eq.normalized_fields_match is True
+
+    # Verify mismatch detection catches payload divergence
+    mt_res.records[0].protocol = "UDP"
+    eq_bad = verify_csv_output_equivalence(seq_res, mt_res, expected_total=502)
+    assert eq_bad.outputs_match is False
+    assert eq_bad.normalized_fields_match is False
+
+    bench = E1PerformanceBenchmark(max_workers=4)
+    report = bench.run_csv_comparison(
+        csv_input=csv_input,
+        batch_id="csv-bench-01",
+        pipeline=pipeline,
+        warmup=True,
+        iterations=3,
+    )
+    assert report["available"] is True
+    assert report["status"] == "completed"
+    assert report["input_format"] == "csv"
+    assert report["total_records"] == 502
+    assert report["processed_records"] == 500
+    assert report["failed_records"] == 2
+    assert report["outputs_match"] is True
+    assert report["sequential"]["execution_time_ms"] > 0
+    assert report["multithreaded"]["execution_time_ms"] > 0
+    assert report["sequential"]["throughput_records_per_second"] > 0
+    assert report["multithreaded"]["throughput_records_per_second"] > 0
+    assert "speedup" in report["comparison"]
+
+    # Empty/None CSV benchmark input returns clean unavailable payload
+    empty_report = bench.run_csv_comparison(None, batch_id="csv-bench-empty")
+    assert empty_report["available"] is False
+    assert empty_report["status"] == "unavailable"

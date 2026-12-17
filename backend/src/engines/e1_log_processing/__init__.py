@@ -5,7 +5,14 @@ record normalization, bounded concurrency, and pipeline orchestration.
 """
 
 from .concurrent_processor import ConcurrentProcessor, ConcurrencyStats
-from .csv_parser import CsvHeaderValidationResult, CsvParseOutcome, CsvParser
+from .csv_parser import (
+    ALLOWED_MANUAL_CANONICAL_FIELDS,
+    CsvBenchmarkInput,
+    CsvHeaderValidationResult,
+    CsvInspectionResult,
+    CsvParseOutcome,
+    CsvParser,
+)
 from .log_ingestion import IngestedFileMetadata, IngestionBatch, LogIngestion
 from .log_parser import ParsedPacket, PcapParser
 from .log_processor import (
@@ -18,6 +25,7 @@ from .log_validation import LogValidator, ValidationResult
 from .performance_benchmark import (
     E1PerformanceBenchmark,
     EquivalenceReport,
+    verify_csv_output_equivalence,
     verify_output_equivalence,
 )
 from .processing_pipeline import (
@@ -34,7 +42,10 @@ __all__ = [
     "IngestionBatch",
     "CsvParser",
     "CsvParseOutcome",
+    "CsvBenchmarkInput",
     "CsvHeaderValidationResult",
+    "CsvInspectionResult",
+    "ALLOWED_MANUAL_CANONICAL_FIELDS",
     "LogValidator",
     "ValidationResult",
     "PcapParser",
@@ -53,4 +64,5 @@ __all__ = [
     "E1PerformanceBenchmark",
     "EquivalenceReport",
     "verify_output_equivalence",
+    "verify_csv_output_equivalence",
 ]

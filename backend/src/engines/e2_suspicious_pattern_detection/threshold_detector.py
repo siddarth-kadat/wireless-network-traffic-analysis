@@ -21,6 +21,27 @@ from .rule_evaluator import extract_record_field
 logger = get_logger(__name__)
 
 
+def _extract_record_epoch(record: Union[ProcessedRecord, Dict[str, Any]]) -> float:
+    """Extracts event epoch seconds, falling back to numeric relative_timestamp when absolute time is unavailable."""
+    ts_val = getattr(record, "timestamp", None)
+    if ts_val is None and isinstance(record, dict):
+        ts_val = record.get("timestamp")
+    if ts_val is not None and str(ts_val).strip() != "":
+        return parse_timestamp_epoch(ts_val)
+
+    details = getattr(record, "log_details", None)
+    if details is None and isinstance(record, dict):
+        details = record.get("log_details")
+    if isinstance(details, dict):
+        raw_det = details.get("raw_details")
+        if isinstance(raw_det, dict) and raw_det.get("relative_timestamp") is not None:
+            try:
+                return float(raw_det["relative_timestamp"])
+            except (ValueError, TypeError):
+                pass
+    return parse_timestamp_epoch(None)
+
+
 def parse_timestamp_epoch(ts: Optional[Union[str, float, int]]) -> float:
     """Parses timestamp into float epoch seconds.
 
@@ -149,10 +170,7 @@ class ThresholdDetector:
         tracking_key = f"r{rule_id or 0}_{group_by_field or 'global'}_{key_val}"
 
         # Extract record timestamp
-        ts_val = getattr(record, "timestamp", None)
-        if ts_val is None and isinstance(record, dict):
-            ts_val = record.get("timestamp")
-        ts_epoch = parse_timestamp_epoch(ts_val)
+        ts_epoch = _extract_record_epoch(record)
 
         # Record event in sliding window
         window = self.window_tracker.add_event(
@@ -220,10 +238,7 @@ class ThresholdDetector:
 
         tracking_key = f"r{rule_id or 0}_{analysis_type}_{key_val}"
 
-        ts_val = getattr(record, "timestamp", None)
-        if ts_val is None and isinstance(record, dict):
-            ts_val = record.get("timestamp")
-        ts_epoch = parse_timestamp_epoch(ts_val)
+        ts_epoch = _extract_record_epoch(record)
 
         # Determine if this record matches the target condition (for ratio)
         is_target_event = True
@@ -333,10 +348,7 @@ class ThresholdDetector:
 
         tracking_key = f"r{rule_id or 0}_distinct_{target_field}_{key_val}"
 
-        ts_val = getattr(record, "timestamp", None)
-        if ts_val is None and isinstance(record, dict):
-            ts_val = record.get("timestamp")
-        ts_epoch = parse_timestamp_epoch(ts_val)
+        ts_epoch = _extract_record_epoch(record)
 
         # Store the target field value in sliding window
         window = self.cardinality_tracker.add_event(

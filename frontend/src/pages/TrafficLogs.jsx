@@ -142,16 +142,32 @@ export default function TrafficLogs() {
     {
       key: 'timestamp',
       label: 'TIMESTAMP',
-      render: (row) => (
-        <div className="space-y-0.5" title={row.timestamp || ''}>
-          <span className="text-secondary font-mono text-xs block whitespace-nowrap">
-            {formatPacketTimestamp(row.timestamp)}
-          </span>
-          <span className="text-muted font-mono text-[10px] block">
-            {row.timestamp || 'N/A'}
-          </span>
-        </div>
-      ),
+      render: (row) => {
+        if (row.absolute_timestamp_available === false) {
+          return (
+            <div className="space-y-0.5">
+              <span className="text-secondary font-mono text-xs font-semibold block whitespace-nowrap">
+                {row.relative_timestamp !== null && row.relative_timestamp !== undefined
+                  ? `Relative +${Number(row.relative_timestamp).toFixed(6)}s`
+                  : 'Relative Time'}
+              </span>
+              <span className="text-muted italic text-[10px] block">
+                Absolute timestamp unavailable
+              </span>
+            </div>
+          );
+        }
+        return (
+          <div className="space-y-0.5" title={row.timestamp || ''}>
+            <span className="text-secondary font-mono text-xs block whitespace-nowrap">
+              {formatPacketTimestamp(row.timestamp)}
+            </span>
+            <span className="text-muted font-mono text-[10px] block">
+              {row.timestamp || 'N/A'}
+            </span>
+          </div>
+        );
+      },
     },
     {
       key: 'protocol',
@@ -181,9 +197,16 @@ export default function TrafficLogs() {
           <div>
             <span className="text-[10px] text-muted mr-1">IP:</span>
             {row.source_address ? (
-              <span className="text-secondary font-bold">{row.source_address}</span>
+              <span className="text-secondary font-bold">
+                {row.source_address}
+                {row.source_port !== null && row.source_port !== undefined ? `:${row.source_port}` : ''}
+              </span>
             ) : (
-              <span className="text-muted italic font-sans">N/A (L2 Frame)</span>
+              <span className="text-muted italic font-sans">
+                {row.source_port !== null && row.source_port !== undefined
+                  ? `N/A (Port ${row.source_port})`
+                  : 'N/A (L2 Frame)'}
+              </span>
             )}
           </div>
           <div className="text-[11px]">
@@ -201,9 +224,16 @@ export default function TrafficLogs() {
           <div>
             <span className="text-[10px] text-muted mr-1">IP:</span>
             {row.destination_address ? (
-              <span className="text-secondary font-bold">{row.destination_address}</span>
+              <span className="text-secondary font-bold">
+                {row.destination_address}
+                {row.destination_port !== null && row.destination_port !== undefined ? `:${row.destination_port}` : ''}
+              </span>
             ) : (
-              <span className="text-muted italic font-sans">N/A (L2 Frame)</span>
+              <span className="text-muted italic font-sans">
+                {row.destination_port !== null && row.destination_port !== undefined
+                  ? `N/A (Port ${row.destination_port})`
+                  : 'N/A (L2 Frame)'}
+              </span>
             )}
           </div>
           <div className="text-[11px]">

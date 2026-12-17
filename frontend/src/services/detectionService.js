@@ -1,4 +1,10 @@
-import { apiRequest, SEED_DETECTION_RESULTS, SEED_RULES } from './api';
+/**
+ * Detection Results and Predefined Rules Service.
+ *
+ * Fetches real E2 detection results and E4 alert metadata directly from PostgreSQL
+ * via /api/detection endpoints without falling back to seed or mock arrays.
+ */
+import { apiRequest, SEED_RULES } from './api';
 
 function normalizeRule(r) {
   return {
@@ -9,57 +15,75 @@ function normalizeRule(r) {
       threshold: r.threshold_value,
       window_sec: r.time_window_seconds,
     },
-    description: r.description || r.suspicious_activity || 'Deterministic detection rule',
+    description: r.description || r.suspicious_activity || '',
   };
 }
 
 function normalizeResult(res) {
+  const matched =
+    res.rule_match_status !== undefined
+      ? Boolean(res.rule_match_status)
+      : Boolean(res.is_suspicious);
+
+  const evidence =
+    res.evidence_data !== undefined
+      ? res.evidence_data
+      : res.detection_evidence !== undefined
+        ? res.detection_evidence
+        : null;
+
   return {
     ...res,
-    is_suspicious: res.is_suspicious !== undefined ? res.is_suspicious : (res.rule_match_status !== undefined ? res.rule_match_status : true),
-    detection_timestamp: res.detection_timestamp || res.detection_time || new Date().toISOString(),
-    evidence_data: res.evidence_data || res.detection_evidence || { reason: 'Matched deterministic criteria' },
+    rule_match_status: matched,
+    is_suspicious: matched,
+    detection_timestamp: res.detection_timestamp || res.detection_time || '',
+    evidence_data: evidence,
   };
 }
 
 let memoryRules = SEED_RULES.map(normalizeRule);
-let memoryResults = SEED_DETECTION_RESULTS.map(normalizeResult);
 
-/**
- * Detection Results and Predefined Rules Service.
- */
 export const detectionService = {
   /**
-   * Fetches detection results produced by E2.
+   * Fetches paginated, filtered, sorted E2 detection results directly from PostgreSQL.
    */
   async getDetectionResults(params = {}) {
-    const query = new URLSearchParams(params).toString();
-    const live = await apiRequest(`/api/detection/results${query ? `?${query}` : ''}`);
-    if (live && Array.isArray(live)) {
-      return live.map(normalizeResult);
-    }
-    if (live && Array.isArray(live.items)) {
-      return live.items.map(normalizeResult);
+    const queryParams = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        queryParams.set(k, String(v));
+      }
+    });
+    const qs = queryParams.toString();
+    const live = await apiRequest(`/api/detection/results${qs ? `?${qs}` : ''}`, {
+      requireLive: true,
+    });
+
+    if (!live || !Array.isArray(live.items)) {
+      throw new Error('Backend returned an invalid detection results response.');
     }
 
-    let items = [...memoryResults];
-    if (params.matchStatus !== undefined && params.matchStatus !== '') {
-      const boolStatus = params.matchStatus === 'true' || params.matchStatus === true;
-      items = items.filter((r) => r.is_suspicious === boolStatus);
-    }
-    if (params.search) {
-      const q = params.search.toLowerCase();
-      items = items.filter(
-        (r) =>
-          r.result_id.toLowerCase().includes(q) ||
-          r.rule_id?.toLowerCase().includes(q) ||
-          r.log_id?.toLowerCase().includes(q)
-      );
-    }
+    return {
+      total: Number(live.total ?? live.items.length),
+      all_total: Number(live.all_total ?? live.total ?? live.items.length),
+      matched_total: Number(live.matched_total ?? 0),
+      unmatched_total: Number(live.unmatched_total ?? 0),
+      page: Number(live.page ?? 1),
+      limit: Number(live.limit ?? 25),
+      total_pages: Number(live.total_pages ?? 1),
+      items: live.items.map(normalizeResult),
+    };
+  },
 
-    items.total = items.length;
-    items.items = items;
-    return items;
+  /**
+   * Fetches single detection result by UUID or internal ID.
+   */
+  async getDetectionResultById(resultId) {
+    if (!resultId) return null;
+    const live = await apiRequest(`/api/detection/results/${encodeURIComponent(resultId)}`, {
+      requireLive: true,
+    });
+    return live ? normalizeResult(live) : null;
   },
 
   /**
@@ -88,11 +112,7 @@ export const detectionService = {
     return memoryRules.find((r) => r.rule_id === ruleId);
   },
 
-  /**
-   * Reset in-memory state to baseline seed
-   */
   resetState() {
     memoryRules = SEED_RULES.map(normalizeRule);
-    memoryResults = SEED_DETECTION_RESULTS.map(normalizeResult);
   },
 };

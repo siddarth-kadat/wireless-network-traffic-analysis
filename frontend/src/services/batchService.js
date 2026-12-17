@@ -1,46 +1,104 @@
 /**
  * Batch Service
- * 
- * Handles PCAP/PCAPNG file uploads and processing batch queries.
- * Interacts with backend /api/batches endpoints, falling back to local SOC seed state.
+ *
+ * Handles PCAP/PCAPNG/CAP/CSV uploads and live PostgreSQL batch history queries
+ * through the FastAPI /api/batches endpoints. Never fabricates or falls back to
+ * mock/seed batches when the backend or database is unavailable.
  */
-import { apiRequest, SEED_BATCHES, SEED_PROCESSING_ERRORS } from './api';
-
-// In-memory mutable batch store initialized with seed batches
-let localBatches = [...SEED_BATCHES];
-let localErrors = [...SEED_PROCESSING_ERRORS];
+import { apiRequest } from './api';
 
 export const batchService = {
   /**
-   * Retrieve all log batches with optional status filter
+   * Retrieve processed batches visible to the authenticated user from PostgreSQL.
    */
-  async getBatches(statusFilter = 'ALL', requireLive = false) {
-    const live = await apiRequest('/api/batches', { requireLive });
-    if (requireLive && !Array.isArray(live)) {
-      throw new Error('Unable to fetch batches from backend.');
-    }
-    const source = live && Array.isArray(live) ? live : localBatches;
-    
+  async getBatches(statusFilter = 'ALL', requireLive = true) {
+    const params = new URLSearchParams();
     if (statusFilter && statusFilter !== 'ALL') {
-      return source.filter((b) => b.processing_status === statusFilter);
+      params.set('statusFilter', statusFilter);
     }
-    return [...source];
+    const qs = params.toString();
+    const live = await apiRequest(`/api/batches${qs ? `?${qs}` : ''}`, {
+      requireLive: requireLive !== false,
+    });
+    if (!Array.isArray(live)) {
+      throw new Error('Backend returned an invalid batch list response.');
+    }
+    return live;
   },
 
   /**
-   * Retrieve single batch details by batch_id
+   * Retrieve paginated, filtered, sorted batch history directly from PostgreSQL.
+   */
+  async getBatchHistory({
+    statusFilter = 'ALL',
+    search = '',
+    sortBy = 'submitted_at',
+    sortDir = 'desc',
+    page = 1,
+    limit = 10,
+  } = {}) {
+    const params = new URLSearchParams();
+    if (statusFilter && statusFilter !== 'ALL') {
+      params.set('statusFilter', statusFilter);
+    }
+    if (search && search.trim()) {
+      params.set('search', search.trim());
+    }
+    if (sortBy) {
+      params.set('sort_by', sortBy);
+    }
+    if (sortDir) {
+      params.set('sort_dir', sortDir);
+    }
+    params.set('page', String(page));
+    params.set('limit', String(limit));
+
+    const res = await apiRequest(`/api/batches/history?${params.toString()}`, {
+      requireLive: true,
+    });
+    if (!res || !Array.isArray(res.items)) {
+      throw new Error('Backend returned an invalid batch history response.');
+    }
+    return res;
+  },
+
+  /**
+   * Retrieve single batch details by batch UUID or internal ID.
    */
   async getBatchById(batchId) {
-    const live = await apiRequest(`/api/batches/${batchId}`);
-    if (live) return live;
-    return localBatches.find((b) => b.batch_id === batchId) || null;
+    if (!batchId) return null;
+    return apiRequest(`/api/batches/${encodeURIComponent(batchId)}`, { requireLive: true });
   },
 
   /**
-   * Upload a PCAP/PCAPNG/CSV traffic file to the backend for E1-E4 processing and PostgreSQL persistence.
+   * Retrieve complete PostgreSQL audit details (counts, alerts, detection results, errors) for one batch.
    */
-  async uploadBatch(file, userId, onProgress) {
-    // Basic validation
+  async getBatchAudit(batchId) {
+    if (!batchId) throw new Error('Batch ID is required for audit lookup.');
+    return apiRequest(`/api/batches/${encodeURIComponent(batchId)}/audit`, { requireLive: true });
+  },
+
+  /**
+   * Inspect CSV headers and first few rows (64 KB slice) for automatic/manual column mapping.
+   */
+  async inspectCsv(file) {
+    if (!file) throw new Error('No CSV file selected.');
+    const sliceBlob = file.slice(0, 65536);
+    const previewFile = new File([sliceBlob], file.name, { type: file.type || 'text/csv' });
+    const formData = new FormData();
+    formData.append('file', previewFile);
+
+    return apiRequest('/api/batches/inspect-csv', {
+      method: 'POST',
+      body: formData,
+      requireLive: true,
+    });
+  },
+
+  /**
+   * Upload a PCAP/PCAPNG/CAP/CSV traffic file to the backend for E1-E4 processing and PostgreSQL persistence.
+   */
+  async uploadBatch(file, userId, onProgress, options = {}) {
     if (!file) throw new Error('No capture or CSV file selected.');
     const validExts = ['.pcap', '.pcapng', '.cap', '.csv'];
     const lowerName = file.name.toLowerCase();
@@ -62,6 +120,12 @@ export const batchService = {
     formData.append('file', file);
     if (userId !== undefined && userId !== null && String(userId).trim() !== '') {
       formData.append('user_id', String(userId));
+    }
+    if (options.columnMapping && Object.keys(options.columnMapping).length > 0) {
+      formData.append('column_mapping', JSON.stringify(options.columnMapping));
+    }
+    if (options.captureStartTime && String(options.captureStartTime).trim() !== '') {
+      formData.append('capture_start_time', String(options.captureStartTime).trim());
     }
 
     if (onProgress) onProgress(25);
@@ -91,30 +155,34 @@ export const batchService = {
       );
     }
 
-    localBatches.unshift(live);
     return live;
   },
 
   /**
-   * Retrieve processing errors associated with a batch
+   * Retrieve processing errors associated with a batch from PostgreSQL.
    */
   async getBatchErrors(batchId) {
-    const live = await apiRequest(`/api/batches/${batchId}/errors`);
-    if (live && Array.isArray(live)) return live;
-    return localErrors.filter((e) => !batchId || e.batch_id === batchId);
+    if (!batchId) return [];
+    const live = await apiRequest(`/api/batches/${encodeURIComponent(batchId)}/errors`, {
+      requireLive: true,
+    });
+    if (!Array.isArray(live)) {
+      throw new Error('Backend returned an invalid batch error list.');
+    }
+    return live;
   },
 
   /**
-   * Retrieve E1 sequential vs multithreaded performance comparison for a batch
+   * Retrieve E1 sequential vs multithreaded performance comparison for a batch.
    */
   async getBatchPerformance(batchId) {
     if (!batchId) return null;
-    const live = await apiRequest(`/api/batches/${batchId}/performance`);
+    const live = await apiRequest(`/api/batches/${encodeURIComponent(batchId)}/performance`);
     return live || null;
   },
 
   /**
-   * Retrieve the latest E1 sequential vs multithreaded performance comparison
+   * Retrieve the latest E1 sequential vs multithreaded performance comparison.
    */
   async getLatestPerformance() {
     const live = await apiRequest('/api/batches/performance/latest');
@@ -122,10 +190,7 @@ export const batchService = {
   },
 
   /**
-   * Reset local state to seed data (useful for test resets)
+   * Retained for interface compatibility; live PostgreSQL state is not seed-reset from UI.
    */
-  resetState() {
-    localBatches = [...SEED_BATCHES];
-    localErrors = [...SEED_PROCESSING_ERRORS];
-  },
+  resetState() {},
 };

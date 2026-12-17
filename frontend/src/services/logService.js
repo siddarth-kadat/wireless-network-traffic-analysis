@@ -29,11 +29,25 @@ function normalizeLogItem(item) {
       ? String(item.destination_mac).trim()
       : null;
 
+  const rawDetails = details.raw_details || {};
+  const absTsAvailable =
+    item.absolute_timestamp_available !== undefined
+      ? Boolean(item.absolute_timestamp_available)
+      : rawDetails.absolute_timestamp_available !== undefined
+      ? Boolean(rawDetails.absolute_timestamp_available)
+      : true;
+
   return {
     ...item,
     packet_length: rawPacketLength,
     packet_index: item.packet_index ?? details.packet_index ?? null,
     link_layer_type: item.link_layer_type || details.link_layer_type || null,
+    relative_timestamp: item.relative_timestamp ?? rawDetails.relative_timestamp ?? null,
+    timestamp_type: item.timestamp_type || rawDetails.timestamp_type || 'absolute',
+    absolute_timestamp_available: absTsAvailable,
+    protocol_source: item.protocol_source || rawDetails.protocol_source || null,
+    source_port: item.source_port ?? details.source_port ?? null,
+    destination_port: item.destination_port ?? details.destination_port ?? null,
     ssid: item.ssid ?? wireless.ssid ?? details.ssid ?? null,
     bssid: item.bssid ?? wireless.bssid ?? details.bssid ?? null,
     frame_type: item.frame_type ?? wireless.frame_type ?? details.frame_type ?? null,

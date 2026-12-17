@@ -14,14 +14,23 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile, status
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.src.common.configuration import settings
 from backend.src.common.logger import get_logger
 from backend.src.coordination.engine_coordinator import default_engine_coordinator
 from backend.src.database.connection import SessionLocal
-from backend.src.database.models import Log_Batch, Processing_Error, Traffic_Log, User
+from backend.src.database.models import (
+    Alert,
+    Detection_Result,
+    Detection_Rule,
+    Log_Batch,
+    Processing_Error,
+    Traffic_Log,
+    User,
+)
+from backend.src.engines.e1_log_processing import ALLOWED_MANUAL_CANONICAL_FIELDS, CsvParser
 from backend.src.security.authorization import authenticate_bearer_header, is_admin_user
 from backend.src.security.input_sanitization import sanitize_filename
 
@@ -118,8 +127,8 @@ def _resolve_accessible_batch(
     return batch
 
 
-def _format_batch(b: Log_Batch) -> Dict[str, Any]:
-    return {
+def _format_batch(b: Log_Batch, traffic_logs_count: Optional[int] = None) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
         "batch_id": str(b.batch_uuid),
         "internal_id": b.batch_id,
         "user_id": b.user_id,
@@ -130,6 +139,118 @@ def _format_batch(b: Log_Batch) -> Dict[str, Any]:
         "total_records": b.total_records,
         "processed_records": b.processed_records,
         "failed_records": b.failed_records,
+    }
+    if traffic_logs_count is not None:
+        payload["traffic_logs_count"] = traffic_logs_count
+    return payload
+
+
+def _build_batch_filters(
+    current_user: User,
+    status_filter: Optional[str] = None,
+    search: Optional[str] = None,
+) -> List[Any]:
+    """Builds parameterized SQLAlchemy filters for batch history queries."""
+    filters: List[Any] = []
+    if not is_admin_user(current_user):
+        filters.append(Log_Batch.user_id == current_user.user_id)
+    if isinstance(status_filter, str) and status_filter.strip() and status_filter.strip().upper() != "ALL":
+        filters.append(Log_Batch.processing_status == status_filter.strip().upper())
+    if isinstance(search, str) and search.strip():
+        q = f"%{search.strip()}%"
+        filters.append(
+            or_(
+                Log_Batch.file_name.ilike(q),
+                Log_Batch.file_format.ilike(q),
+                Log_Batch.processing_status.ilike(q),
+                cast(Log_Batch.batch_uuid, String).ilike(q),
+            )
+        )
+    return filters
+
+
+def _resolve_batch_order(sort_by: Optional[str], sort_dir: Optional[str]) -> Any:
+    """Maps validated sort column & direction strings to an ORDER BY expression."""
+    sort_map = {
+        "batch_id": Log_Batch.batch_uuid,
+        "internal_id": Log_Batch.batch_id,
+        "file_name": Log_Batch.file_name,
+        "file_format": Log_Batch.file_format,
+        "processing_status": Log_Batch.processing_status,
+        "total_records": Log_Batch.total_records,
+        "processed_records": Log_Batch.processed_records,
+        "failed_records": Log_Batch.failed_records,
+        "submitted_at": Log_Batch.submitted_at,
+    }
+    key = sort_by.strip() if isinstance(sort_by, str) and sort_by.strip() else "internal_id"
+    col = sort_map.get(key, Log_Batch.batch_id)
+    direction = sort_dir.strip().lower() if isinstance(sort_dir, str) and sort_dir.strip() else "desc"
+    return col.asc() if direction == "asc" else col.desc()
+
+
+def _get_traffic_log_counts_for_batches(session: Session, internal_batch_ids: List[int]) -> Dict[int, int]:
+    """Fetches actual stored traffic_logs counts grouped by internal batch_id."""
+    if not internal_batch_ids:
+        return {}
+    rows = session.execute(
+        select(Traffic_Log.batch_id, func.count(Traffic_Log.log_id))
+        .where(Traffic_Log.batch_id.in_(internal_batch_ids))
+        .group_by(Traffic_Log.batch_id)
+    ).all()
+    return {int(bid): int(cnt) for bid, cnt in rows}
+
+
+def _get_batch_audit_counts(session: Session, internal_batch_id: int) -> Dict[str, int]:
+    """Computes actual child record counts for a batch from PostgreSQL tables."""
+    traffic_logs_count = int(
+        session.scalar(
+            select(func.count(Traffic_Log.log_id)).where(Traffic_Log.batch_id == internal_batch_id)
+        )
+        or 0
+    )
+    detection_results_count = int(
+        session.scalar(
+            select(func.count(Detection_Result.result_id))
+            .join(Traffic_Log, Detection_Result.log_id == Traffic_Log.log_id)
+            .where(Traffic_Log.batch_id == internal_batch_id)
+        )
+        or 0
+    )
+    suspicious_matches_count = int(
+        session.scalar(
+            select(func.count(Detection_Result.result_id))
+            .join(Traffic_Log, Detection_Result.log_id == Traffic_Log.log_id)
+            .where(
+                Traffic_Log.batch_id == internal_batch_id,
+                Detection_Result.rule_match_status.is_(True),
+            )
+        )
+        or 0
+    )
+    alerts_count = int(
+        session.scalar(
+            select(func.count(Alert.alert_id))
+            .join(Detection_Result, Alert.result_id == Detection_Result.result_id)
+            .join(Traffic_Log, Detection_Result.log_id == Traffic_Log.log_id)
+            .where(Traffic_Log.batch_id == internal_batch_id)
+        )
+        or 0
+    )
+    processing_errors_count = int(
+        session.scalar(
+            select(func.count(Processing_Error.error_id)).where(
+                Processing_Error.batch_id == internal_batch_id
+            )
+        )
+        or 0
+    )
+    return {
+        "traffic_logs_count": traffic_logs_count,
+        "detection_results_count": detection_results_count,
+        "suspicious_matches_count": suspicious_matches_count,
+        "unmatched_results_count": max(0, detection_results_count - suspicious_matches_count),
+        "alerts_count": alerts_count,
+        "processing_errors_count": processing_errors_count,
     }
 
 
@@ -167,18 +288,29 @@ def _format_log(
     src_mac = l.source_mac.strip() if (l.source_mac and l.source_mac.strip()) else None
     dst_mac = l.destination_mac.strip() if (l.destination_mac and l.destination_mac.strip()) else None
 
+    raw_details = details_dict.get("raw_details") if isinstance(details_dict.get("raw_details"), dict) else {}
+    abs_ts_available = raw_details.get("absolute_timestamp_available", True)
+    ts_type = raw_details.get("timestamp_type", "absolute")
+    rel_ts = raw_details.get("relative_timestamp")
+
     return {
         "log_id": str(l.log_uuid),
         "internal_id": l.log_id,
         "batch_id": str(batch_uuid) if batch_uuid else str(l.batch_id),
         "internal_batch_id": l.batch_id,
         "batch_file_name": batch_file_name,
-        "timestamp": l.timestamp.isoformat() if l.timestamp else "",
+        "timestamp": (l.timestamp.isoformat() if l.timestamp else "") if abs_ts_available else None,
+        "ingested_at": l.timestamp.isoformat() if l.timestamp else None,
+        "relative_timestamp": rel_ts,
+        "timestamp_type": ts_type,
+        "absolute_timestamp_available": bool(abs_ts_available),
         "source_address": src_addr,
         "destination_address": dst_addr,
         "source_mac": src_mac,
         "destination_mac": dst_mac,
         "protocol": l.protocol or "UNKNOWN",
+        "protocol_source": raw_details.get("protocol_source"),
+        "protocol_inference_reason": raw_details.get("protocol_inference_reason"),
         "packet_length": packet_length,
         "captured_length": details_dict.get("captured_length"),
         "packet_index": details_dict.get("packet_index"),
@@ -187,6 +319,9 @@ def _format_log(
         "transport_protocol": details_dict.get("transport_protocol"),
         "source_port": details_dict.get("source_port"),
         "destination_port": details_dict.get("destination_port"),
+        "tcp_flags": details_dict.get("tcp_flags"),
+        "tcp_window_size": raw_details.get("tcp_window_size"),
+        "tcp_ack_rtt": raw_details.get("tcp_ack_rtt"),
         "ssid": ssid,
         "bssid": bssid,
         "frame_type": frame_type,
@@ -197,19 +332,132 @@ def _format_log(
     }
 
 
+def _parse_manual_column_mapping(raw_mapping: Optional[str]) -> Optional[Dict[str, str]]:
+    """Parses and validates an optional JSON manual column_mapping payload."""
+    if not isinstance(raw_mapping, str) or not raw_mapping.strip():
+        return None
+    try:
+        parsed = json.loads(raw_mapping)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid column_mapping JSON: {exc}",
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="column_mapping must be a JSON object mapping canonical fields to CSV column headers.",
+        )
+
+    cleaned: Dict[str, str] = {}
+    for k, v in parsed.items():
+        if v is None or not str(v).strip():
+            continue
+        canon = str(k).strip()
+        if canon not in ALLOWED_MANUAL_CANONICAL_FIELDS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported canonical mapping key '{canon}'.",
+            )
+        cleaned[canon] = str(v).strip()
+
+    return cleaned or None
+
+
 # ==============================================================================
 # Batches & PCAP Ingestion
 # ==============================================================================
+
+@router.post("/batches/inspect-csv")
+async def inspect_csv_upload(
+    file: UploadFile = File(...),
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Inspects CSV headers and first 5 rows for automatic vs manual column mapping fallback."""
+    _get_authenticated_user(authorization)
+
+    clean_filename = sanitize_filename(file.filename or "upload.csv")
+    if Path(clean_filename).suffix.lower() != ".csv":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"inspect-csv supports .csv files only (received '{clean_filename}').",
+        )
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    temp_dir = UPLOAD_DIR / f"insp_{uuid.uuid4().hex[:8]}"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_target = temp_dir / clean_filename
+
+    try:
+        # Read at most 256 KB for header + 5 preview rows
+        head_bytes = file.file.read(256 * 1024)
+        if not head_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Uploaded file '{clean_filename}' is empty (0 bytes).",
+            )
+        temp_target.write_bytes(head_bytes)
+
+        insp = CsvParser().inspect_csv_headers(temp_target, preview_limit=5)
+        return {
+            "file_name": clean_filename,
+            "auto_mapping_confident": insp.auto_mapping_confident,
+            "headers": insp.headers,
+            "detected_mapping": insp.detected_mapping,
+            "missing_requirements": insp.missing_requirements,
+            "ambiguous_columns": insp.ambiguous_columns,
+            "inferred_protocol_capable": insp.inferred_protocol_capable,
+            "preview_rows": insp.preview_rows,
+            "errors": insp.errors,
+        }
+    finally:
+        if temp_target.exists():
+            try:
+                temp_target.unlink()
+            except OSError:
+                pass
+        if temp_dir.exists():
+            try:
+                temp_dir.rmdir()
+            except OSError:
+                pass
+
 
 @router.post("/batches/upload")
 async def upload_pcap_batch(
     file: UploadFile = File(...),
     user_id: Optional[str] = Form(None),
+    batch_id: Optional[str] = Form(None),
+    column_mapping: Optional[str] = Form(None),
+    capture_start_time: Optional[str] = Form(None),
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     """Uploads and processes a PCAP, PCAPNG, CAP, or CSV traffic file through all 4 engines."""
     current_user = _get_authenticated_user(authorization)
     effective_user_id: int = current_user.user_id
+    clean_batch_id: Optional[str] = None
+    if isinstance(batch_id, str) and batch_id.strip():
+        try:
+            clean_batch_id = str(uuid.UUID(batch_id.strip()))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid batch_id UUID '{batch_id}'.",
+            ) from exc
+        with SessionLocal() as session:
+            existing_batch = _lookup_batch_by_identifier(session, clean_batch_id)
+            if existing_batch is not None and not is_admin_user(current_user) and existing_batch.user_id != current_user.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: You do not have permission to retry this batch.",
+                )
+    parsed_column_mapping = _parse_manual_column_mapping(column_mapping)
+    clean_capture_start = (
+        capture_start_time.strip()
+        if isinstance(capture_start_time, str) and capture_start_time.strip()
+        else None
+    )
 
     clean_filename = sanitize_filename(file.filename or "capture.pcap")
     ext = Path(clean_filename).suffix.lower()
@@ -265,6 +513,9 @@ async def upload_pcap_batch(
         summary = default_engine_coordinator.process_pcap_file(
             file_path=temp_target,
             user_id=effective_user_id,
+            batch_id=clean_batch_id,
+            column_mapping=parsed_column_mapping,
+            capture_start_time=clean_capture_start,
         )
 
         if summary.get("processing_status") == "FAILED" or not summary.get("persistence_verified", False):
@@ -325,6 +576,9 @@ async def upload_pcap_batch(
             "alerts_generated": summary["alerts_generated"],
             "persistence_verified": summary["persistence_verified"],
             "validation_errors": summary.get("validation_errors", []),
+            "mapped_columns": summary.get("mapped_columns", {}),
+            "protocol_sources": summary.get("protocol_sources", {}),
+            "timestamp_modes": summary.get("timestamp_modes", {}),
             "summary": summary,
             "performance_comparison": performance_comparison,
         }
@@ -354,21 +608,65 @@ async def upload_pcap_batch(
 @router.get("/batches")
 def list_batches(
     status: Optional[str] = Query(None, alias="statusFilter"),
-    limit: int = Query(50, ge=1, le=500),
+    limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
+    search: Optional[str] = Query(None),
+    sort_by: Optional[str] = Query(None),
+    sort_dir: Optional[str] = Query("desc"),
     authorization: Optional[str] = Header(None),
 ) -> List[Dict[str, Any]]:
-    """List processed capture batches visible to the authenticated user, newest first."""
+    """List processed capture batches visible to the authenticated user."""
     current_user = _get_authenticated_user(authorization)
+    filters = _build_batch_filters(current_user, status_filter=status, search=search)
+    order_expr = _resolve_batch_order(sort_by, sort_dir)
     with SessionLocal() as session:
-        stmt = select(Log_Batch).order_by(Log_Batch.batch_id.desc())
-        if not is_admin_user(current_user):
-            stmt = stmt.where(Log_Batch.user_id == current_user.user_id)
-        if status and status.upper() != "ALL":
-            stmt = stmt.where(Log_Batch.processing_status == status.upper())
-        stmt = stmt.offset(offset).limit(limit)
+        stmt = select(Log_Batch)
+        for cond in filters:
+            stmt = stmt.where(cond)
+        stmt = stmt.order_by(order_expr, Log_Batch.batch_id.desc()).offset(offset).limit(limit)
         batches = list(session.scalars(stmt).all())
-        return [_format_batch(b) for b in batches]
+        counts_by_id = _get_traffic_log_counts_for_batches(session, [b.batch_id for b in batches])
+        return [_format_batch(b, traffic_logs_count=counts_by_id.get(b.batch_id, 0)) for b in batches]
+
+
+@router.get("/batches/history")
+def get_batch_history(
+    status: Optional[str] = Query(None, alias="statusFilter"),
+    search: Optional[str] = Query(None),
+    sort_by: Optional[str] = Query("submitted_at"),
+    sort_dir: Optional[str] = Query("desc"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(10, ge=1, le=200),
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Server-paginated, searchable, sortable processing history backed directly by PostgreSQL."""
+    current_user = _get_authenticated_user(authorization)
+    filters = _build_batch_filters(current_user, status_filter=status, search=search)
+    order_expr = _resolve_batch_order(sort_by, sort_dir)
+    with SessionLocal() as session:
+        count_stmt = select(func.count(Log_Batch.batch_id))
+        data_stmt = select(Log_Batch)
+        for cond in filters:
+            count_stmt = count_stmt.where(cond)
+            data_stmt = data_stmt.where(cond)
+
+        total = int(session.scalar(count_stmt) or 0)
+        offset = (page - 1) * limit
+        batches = list(
+            session.scalars(
+                data_stmt.order_by(order_expr, Log_Batch.batch_id.desc()).offset(offset).limit(limit)
+            ).all()
+        )
+        counts_by_id = _get_traffic_log_counts_for_batches(session, [b.batch_id for b in batches])
+        items = [_format_batch(b, traffic_logs_count=counts_by_id.get(b.batch_id, 0)) for b in batches]
+        total_pages = max(1, (total + limit - 1) // limit) if total > 0 else 1
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "total_pages": total_pages,
+        }
 
 
 @router.get("/batches/performance/latest")
@@ -380,7 +678,7 @@ def get_latest_batch_performance() -> Dict[str, Any]:
     return {
         "available": False,
         "status": "unavailable",
-        "error": "No PCAP benchmark comparison has been recorded in this session yet.",
+        "error": "No capture or CSV benchmark comparison has been recorded in this session yet.",
     }
 
 
@@ -403,11 +701,125 @@ def get_batch(
     batch_id: str,
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
-    """Retrieve details for a single batch by UUID or ID (owner or admin only)."""
+    """Retrieve details and actual PostgreSQL child counts for a single batch (owner or admin only)."""
     current_user = _get_authenticated_user(authorization)
     with SessionLocal() as session:
         batch = _resolve_accessible_batch(session, batch_id, current_user)
-        return _format_batch(batch)
+        counts = _get_batch_audit_counts(session, batch.batch_id)
+        payload = _format_batch(batch, traffic_logs_count=counts["traffic_logs_count"])
+        payload.update(counts)
+        return payload
+
+
+@router.get("/batches/{batch_id}/audit")
+def get_batch_audit(
+    batch_id: str,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Retrieve complete PostgreSQL audit details filtered strictly by the selected batch."""
+    current_user = _get_authenticated_user(authorization)
+    with SessionLocal() as session:
+        batch = _resolve_accessible_batch(session, batch_id, current_user)
+        counts = _get_batch_audit_counts(session, batch.batch_id)
+
+        error_rows = list(
+            session.scalars(
+                select(Processing_Error)
+                .where(Processing_Error.batch_id == batch.batch_id)
+                .order_by(Processing_Error.error_id.asc())
+                .limit(200)
+            ).all()
+        )
+        errors_payload = [
+            {
+                "error_id": str(e.error_uuid),
+                "batch_id": str(batch.batch_uuid),
+                "error_type": e.error_type,
+                "error_message": e.error_message,
+                "error_timestamp": e.error_timestamp.isoformat() if e.error_timestamp else "",
+            }
+            for e in error_rows
+        ]
+
+        det_rows = session.execute(
+            select(Detection_Result, Traffic_Log.log_uuid, Detection_Rule.rule_name, Detection_Rule.protocol)
+            .join(Traffic_Log, Detection_Result.log_id == Traffic_Log.log_id)
+            .join(Detection_Rule, Detection_Result.rule_id == Detection_Rule.rule_id)
+            .where(Traffic_Log.batch_id == batch.batch_id)
+            .order_by(Detection_Result.rule_match_status.desc(), Detection_Result.result_id.desc())
+            .limit(100)
+        ).all()
+        detection_payload = [
+            {
+                "result_id": str(dr.result_uuid),
+                "log_id": str(log_uuid),
+                "rule_id": dr.rule_id,
+                "rule_name": rule_name,
+                "protocol": protocol,
+                "rule_match_status": bool(dr.rule_match_status),
+                "observed_value": dr.observed_value,
+                "threshold_value": dr.threshold_value,
+                "detection_timestamp": dr.detection_time.isoformat() if dr.detection_time else "",
+            }
+            for dr, log_uuid, rule_name, protocol in det_rows
+        ]
+
+        alert_rows = session.execute(
+            select(
+                Alert,
+                Detection_Result.result_uuid,
+                Detection_Rule.rule_name,
+                Detection_Rule.suspicious_activity,
+                Traffic_Log.source_address,
+                Traffic_Log.destination_address,
+            )
+            .join(Detection_Result, Alert.result_id == Detection_Result.result_id)
+            .join(Traffic_Log, Detection_Result.log_id == Traffic_Log.log_id)
+            .join(Detection_Rule, Detection_Result.rule_id == Detection_Rule.rule_id)
+            .where(Traffic_Log.batch_id == batch.batch_id)
+            .order_by(Alert.alert_id.desc())
+            .limit(100)
+        ).all()
+        alerts_payload = []
+        for a, res_uuid, rule_name, suspicious_activity, src_addr, dst_addr in alert_rows:
+            parsed_alert_details: Dict[str, Any] = {}
+            if isinstance(a.alert_details, str):
+                try:
+                    loaded_det = json.loads(a.alert_details)
+                    if isinstance(loaded_det, dict):
+                        parsed_alert_details = loaded_det
+                except Exception:
+                    pass
+            elif isinstance(a.alert_details, dict):
+                parsed_alert_details = a.alert_details
+
+            alerts_payload.append(
+                {
+                    "alert_id": str(a.alert_uuid),
+                    "result_id": str(res_uuid),
+                    "rule_name": rule_name,
+                    "suspicious_activity": parsed_alert_details.get("suspicious_activity") or suspicious_activity,
+                    "severity": a.severity,
+                    "alert_status": a.alert_status,
+                    "source_address": parsed_alert_details.get("source_address") or src_addr,
+                    "destination_address": parsed_alert_details.get("destination_address") or dst_addr,
+                    "alert_timestamp": a.alert_timestamp.isoformat() if a.alert_timestamp else "",
+                    "description": (
+                        parsed_alert_details.get("summary_description")
+                        or parsed_alert_details.get("description")
+                        or parsed_alert_details.get("message")
+                        or ""
+                    ),
+                }
+            )
+
+        return {
+            "batch": _format_batch(batch, traffic_logs_count=counts["traffic_logs_count"]),
+            "counts": counts,
+            "processing_errors": errors_payload,
+            "detection_results": detection_payload,
+            "alerts": alerts_payload,
+        }
 
 
 @router.get("/batches/{batch_id}/errors")

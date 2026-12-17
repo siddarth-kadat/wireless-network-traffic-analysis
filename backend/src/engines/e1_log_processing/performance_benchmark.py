@@ -11,11 +11,12 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ...common.configuration import settings
 from ...common.logger import get_logger
 from .concurrent_processor import ConcurrentProcessor
+from .csv_parser import CsvBenchmarkInput
 from .log_parser import ParsedPacket
 from .processing_pipeline import E1ProcessingPipeline, PacketBatchProcessingResult
 
@@ -55,19 +56,14 @@ class EquivalenceReport:
         return asdict(self)
 
 
-def verify_output_equivalence(
+def _verify_normalized_equivalence(
     sequential_result: PacketBatchProcessingResult,
     multithreaded_result: PacketBatchProcessingResult,
-    input_packets: Sequence[ParsedPacket],
+    expected_total: int,
+    key_extractor: Callable[[Any], Any],
+    should_check_timestamp: Optional[Callable[[Any], bool]] = None,
 ) -> EquivalenceReport:
-    """Verifies that sequential and multithreaded runs produced equivalent normalized outputs.
-
-    Note: `log_id` and `error_id` are UUID4 values generated per execution, and
-    timestamps for packets with `timestamp <= 0` fall back to `datetime.now(UTC)`.
-    All deterministic packet attributes, ordering, counts, and error messages are
-    verified 1-to-1.
-    """
-    expected_total = len(input_packets)
+    """Shared deterministic verification of normalized outputs between sequential and concurrent runs."""
     seq_recs = sequential_result.records
     mt_recs = multithreaded_result.records
     seq_errs = sequential_result.errors
@@ -88,14 +84,14 @@ def verify_output_equivalence(
         and multithreaded_result.counters.total_packets == expected_total
     )
 
-    seq_indices = [r.log_details.get("packet_index") for r in seq_recs]
-    mt_indices = [r.log_details.get("packet_index") for r in mt_recs]
+    seq_keys = [key_extractor(r) for r in seq_recs]
+    mt_keys = [key_extractor(r) for r in mt_recs]
 
     no_duplicates = (
-        len(seq_indices) == len(set(seq_indices))
-        and len(mt_indices) == len(set(mt_indices))
+        len(seq_keys) == len(set(seq_keys))
+        and len(mt_keys) == len(set(mt_keys))
     )
-    no_missing_records = sorted(seq_indices) == sorted(mt_indices)
+    no_missing_records = sorted(seq_keys) == sorted(mt_keys)
 
     normalized_fields_match = True
     mismatch_reason: Optional[str] = None
@@ -115,16 +111,15 @@ def verify_output_equivalence(
             f"Error record count mismatch (seq={len(seq_errs)}, mt={len(mt_errs)})."
         )
     elif not no_duplicates:
-        mismatch_reason = "Duplicate packet_index detected in output records."
+        mismatch_reason = "Duplicate record index detected in output records."
     elif not no_missing_records:
-        mismatch_reason = "Missing or mismatched packet_index set between modes."
+        mismatch_reason = "Missing or mismatched record index set between modes."
     else:
-        ts_by_index = {p.packet_index: p.timestamp for p in input_packets}
-        seq_sorted = sorted(seq_recs, key=lambda r: r.log_details.get("packet_index", 0))
-        mt_sorted = sorted(mt_recs, key=lambda r: r.log_details.get("packet_index", 0))
+        seq_sorted = sorted(seq_recs, key=key_extractor)
+        mt_sorted = sorted(mt_recs, key=key_extractor)
 
         for s_rec, m_rec in zip(seq_sorted, mt_sorted):
-            pkt_idx = s_rec.log_details.get("packet_index")
+            rec_key = key_extractor(s_rec)
             if (
                 s_rec.batch_id != m_rec.batch_id
                 or s_rec.source_address != m_rec.source_address
@@ -135,13 +130,13 @@ def verify_output_equivalence(
                 or s_rec.log_details != m_rec.log_details
             ):
                 normalized_fields_match = False
-                mismatch_reason = f"Normalized payload mismatch at packet_index={pkt_idx}."
+                mismatch_reason = f"Normalized payload mismatch at record key={rec_key}."
                 break
 
-            raw_ts = ts_by_index.get(pkt_idx, 0.0)
-            if raw_ts > 0 and s_rec.timestamp != m_rec.timestamp:
+            check_ts = True if should_check_timestamp is None else should_check_timestamp(rec_key)
+            if check_ts and s_rec.timestamp != m_rec.timestamp:
                 normalized_fields_match = False
-                mismatch_reason = f"Normalized timestamp mismatch at packet_index={pkt_idx}."
+                mismatch_reason = f"Normalized timestamp mismatch at record key={rec_key}."
                 break
 
         if normalized_fields_match:
@@ -173,6 +168,39 @@ def verify_output_equivalence(
         sequential_errors=len(seq_errs),
         multithreaded_errors=len(mt_errs),
         mismatch_reason=mismatch_reason,
+    )
+
+
+def verify_output_equivalence(
+    sequential_result: PacketBatchProcessingResult,
+    multithreaded_result: PacketBatchProcessingResult,
+    input_packets: Sequence[ParsedPacket],
+) -> EquivalenceReport:
+    """Verifies that sequential and multithreaded runs produced equivalent PCAP normalized outputs."""
+    ts_by_index = {p.packet_index: p.timestamp for p in input_packets}
+    return _verify_normalized_equivalence(
+        sequential_result=sequential_result,
+        multithreaded_result=multithreaded_result,
+        expected_total=len(input_packets),
+        key_extractor=lambda r: r.log_details.get("packet_index", 0),
+        should_check_timestamp=lambda idx: ts_by_index.get(idx, 0.0) > 0,
+    )
+
+
+def verify_csv_output_equivalence(
+    sequential_result: PacketBatchProcessingResult,
+    multithreaded_result: PacketBatchProcessingResult,
+    expected_total: int,
+) -> EquivalenceReport:
+    """Verifies that sequential and multithreaded CSV normalization produced equivalent outputs."""
+    return _verify_normalized_equivalence(
+        sequential_result=sequential_result,
+        multithreaded_result=multithreaded_result,
+        expected_total=expected_total,
+        key_extractor=lambda r: (r.log_details.get("raw_details") or {}).get(
+            "csv_row_number", r.log_details.get("packet_index", 0)
+        ),
+        should_check_timestamp=None,
     )
 
 
@@ -245,28 +273,30 @@ class E1PerformanceBenchmark:
         self.timeout_seconds = timeout_seconds
         self.lock_timeout_seconds = lock_timeout_seconds
 
-    def run_comparison(
+    def _execute_timed_comparison(
         self,
-        parsed_packets: Sequence[ParsedPacket],
         batch_id: str,
-        pipeline: Optional[E1ProcessingPipeline] = None,
-        warmup: bool = True,
-        iterations: Optional[int] = None,
-        production_e1_time_ms: Optional[float] = None,
+        total_records: int,
+        empty_error_message: str,
+        warmup_fn: Optional[Callable[[], None]],
+        run_sequential_fn: Callable[[], PacketBatchProcessingResult],
+        run_concurrent_fn: Callable[[ConcurrentProcessor], PacketBatchProcessingResult],
+        verify_equiv_fn: Callable[[PacketBatchProcessingResult, PacketBatchProcessingResult], EquivalenceReport],
+        warmup: bool,
+        iterations: Optional[int],
+        production_e1_time_ms: Optional[float],
+        input_format: str,
+        workload_description: str,
     ) -> Dict[str, Any]:
-        """Executes Mode A (sequential) and Mode B (multithreaded) on identical input.
-
-        Does not perform database writes, E2 detection, or E4 alert generation.
-        Never raises on benchmark-only failure; returns structured status instead.
-        """
-        total_records = len(parsed_packets)
+        """Shared mutex-protected timing harness for PCAP and CSV E1 comparisons."""
         if total_records == 0:
             return {
                 "batch_id": batch_id,
                 "available": False,
                 "status": "unavailable",
+                "input_format": input_format,
                 "total_records": 0,
-                "error": "No parsed packet records available for performance benchmarking.",
+                "error": empty_error_message,
                 "outputs_match": False,
             }
 
@@ -281,14 +311,13 @@ class E1PerformanceBenchmark:
                 "batch_id": batch_id,
                 "available": False,
                 "status": "unavailable",
+                "input_format": input_format,
                 "total_records": total_records,
                 "error": "Benchmark deferred because another benchmark execution is in progress.",
                 "outputs_match": False,
             }
 
         try:
-            runner = pipeline or E1ProcessingPipeline(max_workers=self.max_workers)
-
             chosen_iterations = (
                 iterations
                 if iterations is not None
@@ -298,20 +327,9 @@ class E1PerformanceBenchmark:
 
             bench_start = time.perf_counter()
 
-            # Optional warm-up on a bounded slice so cold-start effects are reduced
             warmup_performed = False
-            if warmup:
-                warmup_slice = parsed_packets[: min(total_records, 500)]
-                warmup_cp = ConcurrentProcessor(
-                    max_workers=self.max_workers,
-                    chunk_size=self.chunk_size,
-                )
-                runner.process_packets_sequential(warmup_slice, batch_id=batch_id)
-                runner.process_packets_concurrent(
-                    warmup_slice,
-                    batch_id=batch_id,
-                    concurrent_processor=warmup_cp,
-                )
+            if warmup and warmup_fn is not None:
+                warmup_fn()
                 warmup_performed = True
 
             seq_runs: List[PacketBatchProcessingResult] = []
@@ -323,6 +341,7 @@ class E1PerformanceBenchmark:
                         "batch_id": batch_id,
                         "available": False,
                         "status": "unavailable",
+                        "input_format": input_format,
                         "total_records": total_records,
                         "error": f"Benchmark exceeded timeout ({self.timeout_seconds:.1f}s).",
                         "outputs_match": False,
@@ -335,41 +354,31 @@ class E1PerformanceBenchmark:
 
                 # Alternate order across iterations to minimize cache/frequency bias
                 if i % 2 == 0:
-                    seq_res = runner.process_packets_sequential(
-                        parsed_packets, batch_id=batch_id
-                    )
+                    seq_res = run_sequential_fn()
                     if (time.perf_counter() - bench_start) > self.timeout_seconds:
                         return {
                             "batch_id": batch_id,
                             "available": False,
                             "status": "unavailable",
+                            "input_format": input_format,
                             "total_records": total_records,
                             "error": f"Benchmark exceeded timeout ({self.timeout_seconds:.1f}s).",
                             "outputs_match": False,
                         }
-                    mt_res = runner.process_packets_concurrent(
-                        parsed_packets,
-                        batch_id=batch_id,
-                        concurrent_processor=bench_cp,
-                    )
+                    mt_res = run_concurrent_fn(bench_cp)
                 else:
-                    mt_res = runner.process_packets_concurrent(
-                        parsed_packets,
-                        batch_id=batch_id,
-                        concurrent_processor=bench_cp,
-                    )
+                    mt_res = run_concurrent_fn(bench_cp)
                     if (time.perf_counter() - bench_start) > self.timeout_seconds:
                         return {
                             "batch_id": batch_id,
                             "available": False,
                             "status": "unavailable",
+                            "input_format": input_format,
                             "total_records": total_records,
                             "error": f"Benchmark exceeded timeout ({self.timeout_seconds:.1f}s).",
                             "outputs_match": False,
                         }
-                    seq_res = runner.process_packets_sequential(
-                        parsed_packets, batch_id=batch_id
-                    )
+                    seq_res = run_sequential_fn()
 
                 seq_runs.append(seq_res)
                 mt_runs.append(mt_res)
@@ -380,11 +389,7 @@ class E1PerformanceBenchmark:
             median_seq = seq_sorted[len(seq_sorted) // 2]
             median_mt = mt_sorted[len(mt_sorted) // 2]
 
-            equiv = verify_output_equivalence(
-                sequential_result=median_seq,
-                multithreaded_result=median_mt,
-                input_packets=parsed_packets,
-            )
+            equiv = verify_equiv_fn(median_seq, median_mt)
 
             seq_s = median_seq.execution_time_seconds
             mt_s = median_mt.execution_time_seconds
@@ -419,6 +424,8 @@ class E1PerformanceBenchmark:
                 "batch_id": batch_id,
                 "available": True,
                 "status": "completed",
+                "input_format": input_format,
+                "workload_description": workload_description,
                 "total_records": total_records,
                 "processed_records": median_mt.counters.processed_packets,
                 "failed_records": median_mt.counters.failed_packets,
@@ -475,9 +482,137 @@ class E1PerformanceBenchmark:
                 "batch_id": batch_id,
                 "available": False,
                 "status": "failed",
+                "input_format": input_format,
                 "total_records": total_records,
                 "error": f"Benchmark execution failed: {str(exc)}",
                 "outputs_match": False,
             }
         finally:
             _BENCHMARK_MUTEX.release()
+
+    def run_comparison(
+        self,
+        parsed_packets: Sequence[ParsedPacket],
+        batch_id: str,
+        pipeline: Optional[E1ProcessingPipeline] = None,
+        warmup: bool = True,
+        iterations: Optional[int] = None,
+        production_e1_time_ms: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Executes Mode A (sequential) and Mode B (multithreaded) on identical ParsedPackets."""
+        total_records = len(parsed_packets)
+        runner = pipeline or E1ProcessingPipeline(max_workers=self.max_workers)
+
+        def _warmup() -> None:
+            warmup_slice = parsed_packets[: min(total_records, 500)]
+            warmup_cp = ConcurrentProcessor(
+                max_workers=self.max_workers,
+                chunk_size=self.chunk_size,
+            )
+            runner.process_packets_sequential(warmup_slice, batch_id=batch_id)
+            runner.process_packets_concurrent(
+                warmup_slice,
+                batch_id=batch_id,
+                concurrent_processor=warmup_cp,
+            )
+
+        return self._execute_timed_comparison(
+            batch_id=batch_id,
+            total_records=total_records,
+            empty_error_message="No parsed packet records available for performance benchmarking.",
+            warmup_fn=_warmup,
+            run_sequential_fn=lambda: runner.process_packets_sequential(
+                parsed_packets, batch_id=batch_id
+            ),
+            run_concurrent_fn=lambda cp: runner.process_packets_concurrent(
+                parsed_packets,
+                batch_id=batch_id,
+                concurrent_processor=cp,
+            ),
+            verify_equiv_fn=lambda s_res, m_res: verify_output_equivalence(
+                sequential_result=s_res,
+                multithreaded_result=m_res,
+                input_packets=parsed_packets,
+            ),
+            warmup=warmup,
+            iterations=iterations,
+            production_e1_time_ms=production_e1_time_ms,
+            input_format="pcap",
+            workload_description=(
+                "Isolated E1 record normalization benchmark on identical preloaded packet records"
+            ),
+        )
+
+    def run_csv_comparison(
+        self,
+        csv_input: Optional[CsvBenchmarkInput],
+        batch_id: str,
+        pipeline: Optional[E1ProcessingPipeline] = None,
+        warmup: bool = True,
+        iterations: Optional[int] = None,
+        production_e1_time_ms: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Executes Mode A (sequential) and Mode B (multithreaded) on identical preloaded CSV rows."""
+        if csv_input is None or not csv_input.is_valid_file or not csv_input.raw_rows:
+            return {
+                "batch_id": batch_id,
+                "available": False,
+                "status": "unavailable",
+                "input_format": "csv",
+                "total_records": 0,
+                "error": "No valid CSV rows available for performance benchmarking.",
+                "outputs_match": False,
+            }
+
+        total_records = len(csv_input.raw_rows)
+        runner = pipeline or E1ProcessingPipeline(max_workers=self.max_workers)
+
+        def _warmup() -> None:
+            warmup_input = CsvBenchmarkInput(
+                file_name=csv_input.file_name,
+                is_valid_file=csv_input.is_valid_file,
+                validation_status=csv_input.validation_status,
+                raw_rows=csv_input.raw_rows[: min(total_records, 500)],
+                header_result=csv_input.header_result,
+                expected_col_count=csv_input.expected_col_count,
+                capture_start_dt=csv_input.capture_start_dt,
+                mapped_columns=csv_input.mapped_columns,
+                warnings=csv_input.warnings,
+            )
+            warmup_cp = ConcurrentProcessor(
+                max_workers=self.max_workers,
+                chunk_size=self.chunk_size,
+            )
+            runner.process_csv_sequential(warmup_input, batch_id=batch_id)
+            runner.process_csv_concurrent(
+                warmup_input,
+                batch_id=batch_id,
+                concurrent_processor=warmup_cp,
+            )
+
+        return self._execute_timed_comparison(
+            batch_id=batch_id,
+            total_records=total_records,
+            empty_error_message="No CSV rows available for performance benchmarking.",
+            warmup_fn=_warmup,
+            run_sequential_fn=lambda: runner.process_csv_sequential(
+                csv_input, batch_id=batch_id
+            )[1],
+            run_concurrent_fn=lambda cp: runner.process_csv_concurrent(
+                csv_input,
+                batch_id=batch_id,
+                concurrent_processor=cp,
+            )[1],
+            verify_equiv_fn=lambda s_res, m_res: verify_csv_output_equivalence(
+                sequential_result=s_res,
+                multithreaded_result=m_res,
+                expected_total=total_records,
+            ),
+            warmup=warmup,
+            iterations=iterations,
+            production_e1_time_ms=production_e1_time_ms,
+            input_format="csv",
+            workload_description=(
+                "Isolated E1 CSV row validation and normalization benchmark on identical preloaded CSV rows"
+            ),
+        )

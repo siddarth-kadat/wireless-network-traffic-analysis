@@ -14,6 +14,21 @@ import { useAuth } from '../context/AuthContext';
 import StatusBadge from '../components/StatusBadge';
 import ProcessingPerformanceComparison from '../components/ProcessingPerformanceComparison';
 
+const MAPPING_FIELD_DEFS = [
+  { key: 'timestamp', label: 'Timestamp (Absolute ISO / Epoch)', group: 'Time' },
+  { key: 'relative_timestamp', label: 'Relative Timestamp (Seconds)', group: 'Time' },
+  { key: 'source_address', label: 'Source IP / Address', group: 'Endpoints' },
+  { key: 'destination_address', label: 'Destination IP / Address', group: 'Endpoints' },
+  { key: 'source_mac', label: 'Source MAC', group: 'Endpoints' },
+  { key: 'destination_mac', label: 'Destination MAC', group: 'Endpoints' },
+  { key: 'protocol', label: 'Protocol', group: 'Protocol & Transport' },
+  { key: 'packet_length', label: 'Packet Length', group: 'Protocol & Transport' },
+  { key: 'source_port', label: 'Source Port', group: 'Protocol & Transport' },
+  { key: 'destination_port', label: 'Destination Port', group: 'Protocol & Transport' },
+  { key: 'ssid', label: 'Wireless SSID', group: 'Wireless (Optional)' },
+  { key: 'bssid', label: 'Wireless BSSID', group: 'Wireless (Optional)' },
+];
+
 export default function UploadPCAP() {
   const { user } = useAuth();
   const navigate = useNavigate();
@@ -24,6 +39,11 @@ export default function UploadPCAP() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [resultBatch, setResultBatch] = useState(null);
+  const [inspectingCsv, setInspectingCsv] = useState(false);
+  const [csvInspection, setCsvInspection] = useState(null);
+  const [manualMapping, setManualMapping] = useState({});
+  const [showManualMapping, setShowManualMapping] = useState(false);
+  const [captureStartTime, setCaptureStartTime] = useState('');
 
   const handleDrag = (e) => {
     e.preventDefault();
@@ -35,10 +55,14 @@ export default function UploadPCAP() {
     }
   };
 
-  const validateAndSetFile = (file) => {
+  const validateAndSetFile = async (file) => {
     setErrorMessage('');
     setResultBatch(null);
     setUploadProgress(0);
+    setCsvInspection(null);
+    setManualMapping({});
+    setShowManualMapping(false);
+    setCaptureStartTime('');
 
     if (!file) return;
 
@@ -70,6 +94,21 @@ export default function UploadPCAP() {
     }
 
     setSelectedFile(file);
+
+    if (lowerName.endsWith('.csv')) {
+      setInspectingCsv(true);
+      try {
+        const insp = await batchService.inspectCsv(file);
+        setCsvInspection(insp);
+        setManualMapping(insp?.detected_mapping || {});
+        setShowManualMapping(!insp?.auto_mapping_confident);
+      } catch (err) {
+        setCsvInspection(null);
+        setErrorMessage(err.message || 'Unable to inspect CSV headers.');
+      } finally {
+        setInspectingCsv(false);
+      }
+    }
   };
 
   const handleDrop = (e) => {
@@ -96,10 +135,19 @@ export default function UploadPCAP() {
     setUploadProgress(0);
 
     try {
+      const options = {};
+      const hasCustomMap = Object.values(manualMapping || {}).some((v) => v && String(v).trim() !== '');
+      if (selectedFile.name.toLowerCase().endsWith('.csv') && showManualMapping && hasCustomMap) {
+        options.columnMapping = manualMapping;
+      }
+      if (captureStartTime && captureStartTime.trim() !== '') {
+        options.captureStartTime = captureStartTime.trim();
+      }
       const batch = await batchService.uploadBatch(
         selectedFile,
         user?.user_id,
-        (progress) => setUploadProgress(progress)
+        (progress) => setUploadProgress(progress),
+        options
       );
       const logsStored = batch?.logs_stored ?? batch?.persisted_records ?? batch?.summary?.logs_stored ?? 0;
       if (!batch || batch.persistence_verified === false || batch.processing_status === 'FAILED' || (batch.processed_records > 0 && logsStored <= 0)) {
@@ -193,6 +241,139 @@ export default function UploadPCAP() {
           )}
         </div>
 
+        {/* CSV Header Inspection & Manual Column Mapping Fallback */}
+        {selectedFile && selectedFile.name.toLowerCase().endsWith('.csv') && inspectingCsv && (
+          <div className="p-3 rounded-md bg-subtle/40 border border-border text-xs text-muted flex items-center gap-2">
+            <span className="w-3.5 h-3.5 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+            <span>Inspecting CSV headers and sample rows...</span>
+          </div>
+        )}
+
+        {selectedFile && csvInspection && !resultBatch && (
+          <div className="p-4 rounded-md bg-subtle/30 border border-border space-y-3 text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <div className="font-bold text-secondary">
+                  {csvInspection.auto_mapping_confident
+                    ? 'Automatic CSV Column Detection Succeeded'
+                    : 'Manual CSV Column Mapping Required'}
+                </div>
+                <p className="text-muted text-[11px] mt-0.5">
+                  {csvInspection.auto_mapping_confident
+                    ? `Detected ${Object.keys(csvInspection.detected_mapping || {}).length} column mappings across ${csvInspection.headers?.length || 0} CSV headers.`
+                    : `Auto-detection could not satisfy: ${(csvInspection.missing_requirements || []).join(', ') || 'column validation'}. Select matching CSV columns below.`}
+                </p>
+              </div>
+              {csvInspection.auto_mapping_confident && (
+                <button
+                  type="button"
+                  onClick={() => setShowManualMapping((prev) => !prev)}
+                  className="px-3 py-1.5 rounded-md bg-white hover:bg-subtle border border-border text-secondary font-bold text-[11px] transition self-start"
+                >
+                  {showManualMapping ? 'Hide Mapping Editor' : 'Review / Edit Mapping'}
+                </button>
+              )}
+            </div>
+
+            {csvInspection.auto_mapping_confident && !showManualMapping && (
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(csvInspection.detected_mapping || {}).map(([canon, hdr]) => (
+                  <span
+                    key={canon}
+                    className="px-2 py-0.5 rounded bg-white border border-border font-mono text-[11px] text-secondary"
+                  >
+                    <span className="text-muted">{hdr}</span> → <span className="text-primary font-bold">{canon}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {showManualMapping && (
+              <div className="space-y-4 pt-2 border-t border-border">
+                {Array.isArray(csvInspection.errors) && csvInspection.errors.length > 0 && (
+                  <div className="p-2.5 rounded bg-error/10 border border-error/20 text-error text-[11px]">
+                    {csvInspection.errors.join(' ')}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {MAPPING_FIELD_DEFS.map((fieldDef) => (
+                    <div key={fieldDef.key} className="space-y-1">
+                      <label className="text-[11px] font-bold text-secondary block">
+                        {fieldDef.label}
+                      </label>
+                      <select
+                        value={manualMapping[fieldDef.key] || ''}
+                        onChange={(e) =>
+                          setManualMapping((prev) => ({
+                            ...prev,
+                            [fieldDef.key]: e.target.value,
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 bg-white border border-border rounded-md text-xs text-secondary font-mono focus:outline-none focus:border-primary"
+                      >
+                        <option value="">-- Unmapped --</option>
+                        {(csvInspection.headers || []).map((hdr) => (
+                          <option key={hdr} value={hdr}>
+                            {hdr}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+
+                {manualMapping.relative_timestamp && !manualMapping.timestamp && (
+                  <div className="p-3 rounded bg-white border border-border space-y-1.5">
+                    <label className="text-[11px] font-bold text-secondary block">
+                      Optional Capture Start Time (ISO 8601 UTC, e.g. 2026-12-16T10:00:00Z)
+                    </label>
+                    <input
+                      type="text"
+                      value={captureStartTime}
+                      onChange={(e) => setCaptureStartTime(e.target.value)}
+                      placeholder="Leave blank to preserve relative seconds without fabricating a date"
+                      className="w-full px-2.5 py-1.5 bg-white border border-border rounded-md text-xs font-mono text-secondary focus:outline-none focus:border-primary"
+                    />
+                  </div>
+                )}
+
+                {Array.isArray(csvInspection.preview_rows) && csvInspection.preview_rows.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-muted uppercase tracking-wider">
+                      CSV Sample Preview (First {csvInspection.preview_rows.length} Rows)
+                    </div>
+                    <div className="overflow-x-auto border border-border rounded-md bg-white">
+                      <table className="min-w-full text-[11px] font-mono">
+                        <thead className="bg-subtle/60 border-b border-border text-secondary">
+                          <tr>
+                            {(csvInspection.headers || []).map((hdr) => (
+                              <th key={hdr} className="px-2.5 py-1.5 text-left font-bold whitespace-nowrap">
+                                {hdr}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border text-muted">
+                          {csvInspection.preview_rows.map((row, rIdx) => (
+                            <tr key={rIdx}>
+                              {(csvInspection.headers || []).map((hdr) => (
+                                <td key={hdr} className="px-2.5 py-1 whitespace-nowrap">
+                                  {row[hdr] !== '' && row[hdr] !== undefined ? row[hdr] : '—'}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Progress Bar */}
         {isProcessing && (
           <div className="space-y-2">
@@ -216,7 +397,7 @@ export default function UploadPCAP() {
         {!resultBatch && (
           <button
             onClick={handleStartProcessing}
-            disabled={!selectedFile || isProcessing}
+            disabled={!selectedFile || isProcessing || inspectingCsv}
             className="w-full py-3 px-4 bg-primary hover:bg-primary-hover active:bg-primary disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold rounded-md text-sm flex items-center justify-center gap-2 transition shadow-2xs"
           >
             <Cpu className="w-4 h-4" />
@@ -317,6 +498,10 @@ export default function UploadPCAP() {
                 onClick={() => {
                   setSelectedFile(null);
                   setResultBatch(null);
+                  setCsvInspection(null);
+                  setManualMapping({});
+                  setShowManualMapping(false);
+                  setCaptureStartTime('');
                 }}
                 className="w-full sm:w-auto py-2 px-4 rounded-md bg-white hover:bg-subtle text-xs text-secondary border border-border font-bold transition"
               >
@@ -337,6 +522,7 @@ export default function UploadPCAP() {
       {/* Processing Performance Comparison */}
       {resultBatch && (
         <ProcessingPerformanceComparison
+          key={resultBatch.batch_id}
           data={resultBatch.performance_comparison}
           batchId={resultBatch.batch_id}
         />

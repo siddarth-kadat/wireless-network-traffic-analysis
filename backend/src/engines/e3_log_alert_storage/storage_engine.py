@@ -22,10 +22,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Generator, List, Optional
 
+from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.src.database.connection import SessionLocal, init_engine
+from backend.src.database.models import Detection_Result, Processing_Error, Traffic_Log
 from backend.src.common.logger import get_logger
 from .alert_repository import AlertRepository
 from .batch_repository import BatchRepository
@@ -229,6 +231,7 @@ class StorageEngine:
             # ---- Traffic logs ----------------------------------------
             logs_stored = 0
             logs_skipped = 0
+            parsed_log_items: List[Tuple[_uuid.UUID, Dict[str, Any]]] = []
             for raw in raw_logs:
                 log_uuid = _parse_uuid(raw.get("log_id"))
                 if log_uuid is None:
@@ -237,39 +240,61 @@ class StorageEngine:
                     )
                     logs_skipped += 1
                     continue
-                if log_repo.exists_by_uuid(log_uuid):
-                    logger.debug(
-                        "store_e1_batch: log_uuid=%s already exists; skipping.", log_uuid
+                parsed_log_items.append((log_uuid, raw))
+
+            existing_log_uuids: set[_uuid.UUID] = set()
+            if parsed_log_items:
+                for start_idx in range(0, len(parsed_log_items), 1000):
+                    uuid_slice = [item[0] for item in parsed_log_items[start_idx : start_idx + 1000]]
+                    existing_log_uuids.update(
+                        session.scalars(
+                            select(Traffic_Log.log_uuid).where(Traffic_Log.log_uuid.in_(uuid_slice))
+                        ).all()
                     )
+
+            pending_logs: List[Traffic_Log] = []
+            for log_uuid, raw in parsed_log_items:
+                if log_uuid in existing_log_uuids:
+                    logger.debug("store_e1_batch: log_uuid=%s already exists; skipping.", log_uuid)
                     logs_skipped += 1
                     continue
-                try:
-                    log_repo.create(
+                existing_log_uuids.add(log_uuid)
+                pending_logs.append(
+                    Traffic_Log(
                         log_uuid=log_uuid,
                         batch_id=batch_id,
                         timestamp=_parse_datetime(raw.get("timestamp")),
                         source_address=str(raw.get("source_address") or ""),
                         destination_address=str(raw.get("destination_address") or ""),
-                        protocol=str(raw.get("protocol", "UNKNOWN")),
+                        protocol=str(raw.get("protocol", "UNKNOWN"))[:20],
                         source_mac=raw.get("source_mac"),
                         destination_mac=raw.get("destination_mac"),
                         log_details=_serialize(raw.get("log_details")),
                     )
-                    logs_stored += 1
+                )
+
+            # Flush traffic logs in chunks of 2000 for high-throughput persistence
+            for start_idx in range(0, len(pending_logs), 2000):
+                chunk = pending_logs[start_idx : start_idx + 2000]
+                try:
+                    session.add_all(chunk)
+                    session.flush()
+                    logs_stored += len(chunk)
                 except IntegrityError:
-                    logger.warning(
-                        "store_e1_batch: IntegrityError for log_uuid=%s; skipping.", log_uuid
-                    )
-                    logs_skipped += 1
-                except Exception as exc:
-                    logger.error(
-                        "store_e1_batch: unexpected error for log_uuid=%s: %s", log_uuid, exc
-                    )
-                    logs_skipped += 1
+                    session.rollback()
+                    for obj in chunk:
+                        try:
+                            session.add(obj)
+                            session.flush()
+                            logs_stored += 1
+                        except IntegrityError:
+                            session.rollback()
+                            logs_skipped += 1
 
             # ---- Processing errors -----------------------------------
             errors_stored = 0
             errors_skipped = 0
+            parsed_err_items: List[Tuple[_uuid.UUID, Dict[str, Any]]] = []
             for raw in raw_errors:
                 error_uuid = _parse_uuid(raw.get("error_id"))
                 if error_uuid is None:
@@ -278,14 +303,24 @@ class StorageEngine:
                     )
                     errors_skipped += 1
                     continue
-                if error_repo.exists_by_uuid(error_uuid):
-                    logger.debug(
-                        "store_e1_batch: error_uuid=%s already exists; skipping.", error_uuid
+                parsed_err_items.append((error_uuid, raw))
+
+            existing_err_uuids: set[_uuid.UUID] = set()
+            if parsed_err_items:
+                for start_idx in range(0, len(parsed_err_items), 1000):
+                    uuid_slice = [item[0] for item in parsed_err_items[start_idx : start_idx + 1000]]
+                    existing_err_uuids.update(
+                        session.scalars(
+                            select(Processing_Error.error_uuid).where(Processing_Error.error_uuid.in_(uuid_slice))
+                        ).all()
                     )
+
+            pending_errors: List[Processing_Error] = []
+            for error_uuid, raw in parsed_err_items:
+                if error_uuid in existing_err_uuids:
                     errors_skipped += 1
                     continue
-
-                # Resolve optional log_id UUID to internal int FK
+                existing_err_uuids.add(error_uuid)
                 raw_log_id: Optional[int] = None
                 raw_log_uuid_str = raw.get("log_id")
                 if raw_log_uuid_str:
@@ -293,26 +328,22 @@ class StorageEngine:
                     if log_uuid_obj:
                         raw_log_id = log_repo.get_internal_id_by_uuid(log_uuid_obj)
 
-                try:
-                    error_repo.create(
+                pending_errors.append(
+                    Processing_Error(
                         error_uuid=error_uuid,
                         batch_id=batch_id,
-                        error_type=str(raw.get("error_type", "UnknownError")),
+                        error_type=str(raw.get("error_type", "UnknownError"))[:100],
                         error_message=str(raw.get("error_message", "")),
                         error_timestamp=_parse_datetime(raw.get("error_timestamp")),
                         log_id=raw_log_id,
                     )
-                    errors_stored += 1
-                except IntegrityError:
-                    logger.warning(
-                        "store_e1_batch: IntegrityError for error_uuid=%s; skipping.", error_uuid
-                    )
-                    errors_skipped += 1
-                except Exception as exc:
-                    logger.error(
-                        "store_e1_batch: unexpected error for error_uuid=%s: %s", error_uuid, exc
-                    )
-                    errors_skipped += 1
+                )
+
+            for start_idx in range(0, len(pending_errors), 2000):
+                chunk = pending_errors[start_idx : start_idx + 2000]
+                session.add_all(chunk)
+                session.flush()
+                errors_stored += len(chunk)
 
             logger.info(
                 "store_e1_batch: batch_uuid=%s, batch_id=%d, "
@@ -466,6 +497,183 @@ class StorageEngine:
                 "result_id": result.result_id,
                 "result_uuid": str(r_uuid),
                 "skipped": False,
+            }
+
+    def store_detection_results_bulk(
+        self, items: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Bulk-persists Detection_Result records with chunked UUID resolution and strict failure tracking."""
+        if not items:
+            return {"persisted_uuids": set(), "failed_uuids": set(), "stored_count": 0, "failed_count": 0}
+
+        persisted_uuids: set[str] = set()
+        failed_uuids: set[str] = set()
+
+        with _session_scope() as session:
+            # 1. Batch resolve log_uuid -> internal log_id
+            log_uuid_objs: List[_uuid.UUID] = []
+            seen_lu: set[_uuid.UUID] = set()
+            for it in items:
+                lu = _parse_uuid(it.get("log_uuid"))
+                if lu and lu not in seen_lu:
+                    seen_lu.add(lu)
+                    log_uuid_objs.append(lu)
+
+            log_id_map: Dict[_uuid.UUID, int] = {}
+            for start_idx in range(0, len(log_uuid_objs), 1000):
+                sl = log_uuid_objs[start_idx : start_idx + 1000]
+                for row_uuid, row_id in session.execute(
+                    select(Traffic_Log.log_uuid, Traffic_Log.log_id).where(
+                        Traffic_Log.log_uuid.in_(sl)
+                    )
+                ).all():
+                    log_id_map[row_uuid] = row_id
+
+            # 2. Construct parameterized Core insert dicts in chunks for high-throughput persistence
+            dict_rows: List[Tuple[str, Dict[str, Any]]] = []
+            for it in items:
+                raw_ru = str(it.get("result_uuid") or "")
+                ru = _parse_uuid(raw_ru)
+                lu = _parse_uuid(it.get("log_uuid"))
+                if ru is None or lu is None or lu not in log_id_map:
+                    failed_uuids.add(raw_ru)
+                    continue
+                dict_rows.append((
+                    raw_ru,
+                    {
+                        "result_uuid": ru,
+                        "log_id": log_id_map[lu],
+                        "rule_id": int(it["rule_id"]),
+                        "rule_match_status": bool(it["rule_match_status"]),
+                        "detection_time": _parse_datetime(it.get("detection_time")),
+                        "observed_value": it.get("observed_value"),
+                        "threshold_value": it.get("threshold_value"),
+                        "detection_evidence": _serialize(it.get("detection_evidence")),
+                    },
+                ))
+
+            for start_idx in range(0, len(dict_rows), 5000):
+                chunk = dict_rows[start_idx : start_idx + 5000]
+                row_dicts = [payload for _, payload in chunk]
+                try:
+                    session.execute(insert(Detection_Result), row_dicts)
+                    session.flush()
+                    persisted_uuids.update(ru for ru, _ in chunk)
+                except IntegrityError:
+                    session.rollback()
+                    for ru, payload in chunk:
+                        try:
+                            session.execute(insert(Detection_Result), [payload])
+                            session.flush()
+                            persisted_uuids.add(ru)
+                        except Exception:
+                            session.rollback()
+                            failed_uuids.add(ru)
+
+        return {
+            "persisted_uuids": persisted_uuids,
+            "failed_uuids": failed_uuids,
+            "stored_count": len(persisted_uuids),
+            "failed_count": len(failed_uuids),
+        }
+
+    def update_batch_status(
+        self,
+        batch_id: int,
+        processing_status: str,
+        total_records: Optional[int] = None,
+        processed_records: Optional[int] = None,
+        failed_records: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Updates an existing Log_Batch processing_status and optional counters atomically."""
+        with _session_scope() as session:
+            batch_repo = BatchRepository(session)
+            updated = batch_repo.update_status(
+                batch_id=batch_id,
+                processing_status=processing_status,
+                total_records=total_records,
+                processed_records=processed_records,
+                failed_records=failed_records,
+            )
+            if updated is None:
+                return None
+            return {
+                "batch_id": updated.batch_id,
+                "batch_uuid": str(updated.batch_uuid),
+                "processing_status": updated.processing_status,
+            }
+
+    def get_existing_batch_retry_context(
+        self, batch_uuid: str
+    ) -> Optional[Dict[str, Any]]:
+        """Inspects an existing batch by UUID so retries reuse committed logs/results without duplication."""
+        b_uuid = _parse_uuid(batch_uuid)
+        if b_uuid is None:
+            return None
+
+        with _session_scope() as session:
+            batch = BatchRepository(session).get_by_uuid(b_uuid)
+            if batch is None:
+                return None
+
+            logs = list(
+                session.scalars(
+                    select(Traffic_Log)
+                    .where(Traffic_Log.batch_id == batch.batch_id)
+                    .order_by(Traffic_Log.log_id.asc())
+                ).all()
+            )
+            log_records: List[Dict[str, Any]] = []
+            log_id_to_uuid: Dict[int, str] = {}
+            for l in logs:
+                l_uuid_str = str(l.log_uuid)
+                log_id_to_uuid[l.log_id] = l_uuid_str
+                parsed_det: Any = {}
+                if l.log_details:
+                    try:
+                        parsed_det = json.loads(l.log_details)
+                    except Exception:
+                        parsed_det = {}
+                raw_det = parsed_det.get("raw_details") if isinstance(parsed_det, dict) else {}
+                abs_avail = raw_det.get("absolute_timestamp_available", True) if isinstance(raw_det, dict) else True
+                log_records.append({
+                    "log_id": l_uuid_str,
+                    "batch_id": str(batch.batch_uuid),
+                    "timestamp": l.timestamp.isoformat() if (l.timestamp and abs_avail) else None,
+                    "source_address": l.source_address or None,
+                    "destination_address": l.destination_address or None,
+                    "source_mac": l.source_mac,
+                    "destination_mac": l.destination_mac,
+                    "protocol": l.protocol,
+                    "log_details": parsed_det if isinstance(parsed_det, dict) else {},
+                })
+
+            existing_result_keys: set[tuple[str, int]] = set()
+            if logs:
+                log_ids = list(log_id_to_uuid.keys())
+                for start_idx in range(0, len(log_ids), 2000):
+                    sl = log_ids[start_idx : start_idx + 2000]
+                    for res_log_id, res_rule_id in session.execute(
+                        select(Detection_Result.log_id, Detection_Result.rule_id).where(
+                            Detection_Result.log_id.in_(sl)
+                        )
+                    ).all():
+                        lu_str = log_id_to_uuid.get(res_log_id)
+                        if lu_str:
+                            existing_result_keys.add((lu_str, res_rule_id))
+
+            return {
+                "batch_id": batch.batch_id,
+                "batch_uuid": str(batch.batch_uuid),
+                "user_id": batch.user_id,
+                "file_name": batch.file_name,
+                "file_format": batch.file_format,
+                "processing_status": batch.processing_status,
+                "total_records": batch.total_records,
+                "processed_records": batch.processed_records,
+                "failed_records": batch.failed_records,
+                "existing_logs": log_records,
+                "existing_result_keys": existing_result_keys,
             }
 
     # ------------------------------------------------------------------

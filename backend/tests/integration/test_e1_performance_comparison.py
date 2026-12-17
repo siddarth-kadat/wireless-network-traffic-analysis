@@ -214,3 +214,121 @@ def test_e2_e3_e4_single_execution_and_benchmark_isolation(
     assert summary_resilient["logs_stored"] == 40
     assert summary_resilient["performance_comparison"]["available"] is False
     assert summary_resilient["performance_comparison"]["status"] == "failed"
+
+
+def test_csv_pcapng_and_consecutive_upload_performance_comparison(
+    isolated_db: Path, multi_packet_pcap: Path, tmp_path: Path
+) -> None:
+    """16. Verifies CSV + PCAPNG uploads return real E1 benchmarks, update latest, and do not duplicate DB rows."""
+    from scapy.utils import wrpcapng
+
+    client = TestClient(app)
+    login_res = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert login_res.status_code == 200
+    headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+    # 1. Small valid CSV upload
+    csv_lines = [
+        "timestamp,source_address,destination_address,source_mac,destination_mac,protocol,packet_length,frame_subtype,ssid"
+    ]
+    for i in range(40):
+        csv_lines.append(
+            f"2026-12-01T10:00:{i % 60:02d}Z,192.168.1.{(i % 25) + 1},192.168.1.254,"
+            f"02:11:22:33:44:{i % 250:02x},ff:ff:ff:ff:ff:ff,802.11_MGMT,128,Deauthentication,BenchNet"
+        )
+    csv_bytes = ("\n".join(csv_lines) + "\n").encode("utf-8")
+
+    res_csv = client.post(
+        "/api/batches/upload",
+        files={"file": ("bench_small.csv", csv_bytes, "text/csv")},
+        headers=headers,
+    )
+    assert res_csv.status_code == 200
+    body_csv = res_csv.json()
+    csv_batch_id = body_csv["batch_id"]
+    csv_internal_id = body_csv["internal_id"]
+    perf_csv = body_csv["performance_comparison"]
+
+    assert body_csv["file_format"] == "csv"
+    assert body_csv["logs_stored"] == 40
+    assert perf_csv is not None
+    assert perf_csv["available"] is True
+    assert perf_csv["status"] == "completed"
+    assert perf_csv["input_format"] == "csv"
+    assert perf_csv["batch_id"] == csv_batch_id
+    assert perf_csv["total_records"] == 40
+    assert perf_csv["outputs_match"] is True
+    assert perf_csv["sequential"]["execution_time_ms"] > 0
+    assert perf_csv["multithreaded"]["execution_time_ms"] > 0
+    assert perf_csv["sequential"]["throughput_records_per_second"] > 0
+    assert perf_csv["multithreaded"]["throughput_records_per_second"] > 0
+
+    # Benchmark does not duplicate Traffic_Log or Detection_Result rows in DB
+    with db_conn.SessionLocal() as session:
+        csv_logs = session.query(Traffic_Log).filter(Traffic_Log.batch_id == csv_internal_id).all()
+        assert len(csv_logs) == 40
+        csv_det_results = (
+            session.query(Detection_Result)
+            .filter(Detection_Result.log_id.in_([l.log_id for l in csv_logs]))
+            .all()
+        )
+        assert len(csv_det_results) == body_csv["detection_results_stored"]
+
+    # GET /performance and /performance/latest return the CSV benchmark
+    assert client.get(f"/api/batches/{csv_batch_id}/performance").json()["batch_id"] == csv_batch_id
+    assert client.get("/api/batches/performance/latest").json()["batch_id"] == csv_batch_id
+
+    # 2. PCAP following CSV updates performance_comparison and /performance/latest
+    res_pcap = client.post(
+        "/api/batches/upload",
+        files={"file": ("follow_up.pcap", multi_packet_pcap.read_bytes(), "application/octet-stream")},
+        headers=headers,
+    )
+    assert res_pcap.status_code == 200
+    body_pcap = res_pcap.json()
+    assert body_pcap["performance_comparison"]["available"] is True
+    assert body_pcap["performance_comparison"]["input_format"] == "pcap"
+    assert body_pcap["performance_comparison"]["batch_id"] == body_pcap["batch_id"]
+    assert client.get("/api/batches/performance/latest").json()["batch_id"] == body_pcap["batch_id"]
+
+    # 3. PCAPNG upload returns benchmark metrics
+    pcapng_path = tmp_path / "sample_capture.pcapng"
+    wrpcapng(
+        str(pcapng_path),
+        [
+            Ether(src="00:11:22:33:44:55", dst="66:77:88:99:aa:bb")
+            / IP(src="10.1.1.2", dst="10.1.1.1")
+            / TCP(sport=12345 + i, dport=443, flags="S")
+            for i in range(12)
+        ],
+    )
+    res_pcapng = client.post(
+        "/api/batches/upload",
+        files={"file": ("sample_capture.pcapng", pcapng_path.read_bytes(), "application/octet-stream")},
+        headers=headers,
+    )
+    assert res_pcapng.status_code == 200
+    body_pcapng = res_pcapng.json()
+    assert body_pcapng["performance_comparison"]["available"] is True
+    assert body_pcapng["performance_comparison"]["total_records"] == 12
+
+    # 4. CSV following PCAP/PCAPNG updates /performance/latest back to the new CSV batch
+    res_csv2 = client.post(
+        "/api/batches/upload",
+        files={"file": ("follow_up.csv", csv_bytes, "text/csv")},
+        headers=headers,
+    )
+    assert res_csv2.status_code == 200
+    body_csv2 = res_csv2.json()
+    assert body_csv2["performance_comparison"]["available"] is True
+    assert body_csv2["performance_comparison"]["batch_id"] == body_csv2["batch_id"]
+    assert client.get("/api/batches/performance/latest").json()["batch_id"] == body_csv2["batch_id"]
+
+    # 5. Invalid CSV returns HTTP 422 and leaves latest benchmark intact
+    res_bad = client.post(
+        "/api/batches/upload",
+        files={"file": ("invalid.csv", b"foo,bar\n1,2\n", "text/csv")},
+        headers=headers,
+    )
+    assert res_bad.status_code == 422
+    assert client.get("/api/batches/performance/latest").json()["batch_id"] == body_csv2["batch_id"]
